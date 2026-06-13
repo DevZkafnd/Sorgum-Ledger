@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { formatRp, MONTH_NAMES } from '../App';
-import { FileSpreadsheet, Printer, CheckCircle, BarChart2, ShieldAlert } from 'lucide-react';
+import { FileSpreadsheet, Printer, CheckCircle, BarChart2, ShieldAlert, RefreshCw } from 'lucide-react';
 
 export default function FinancialReports({ state, actions }) {
   const { coa, journalEntries, journalItems, transactions } = state;
@@ -17,20 +17,30 @@ export default function FinancialReports({ state, actions }) {
   }, [state.activeTab]);
 
   const now = new Date();
+  const availableYears = Array.from(
+    new Set(
+      [...journalEntries, ...transactions]
+        .map(item => {
+          if (!item?.date) return null;
+          const parsed = new Date(item.date);
+          return Number.isNaN(parsed.getTime()) ? null : parsed.getFullYear();
+        })
+        .filter(year => year !== null)
+    )
+  ).sort((a, b) => a - b);
+  const defaultYear = availableYears.includes(now.getFullYear())
+    ? now.getFullYear()
+    : (availableYears[availableYears.length - 1] || now.getFullYear());
+
   const [selectedMonth, setSelectedMonth] = useState(now.getMonth() + 1);
-  const [selectedYear, setSelectedYear] = useState(now.getFullYear());
+  const [selectedYear, setSelectedYear] = useState(defaultYear);
   const [compareMoM, setCompareMoM] = useState(true);
 
   // ── Accounting Period Helpers ─────────────────────────────────────────────
   const getPostedJournalItems = () => {
     return journalItems.filter(ji => {
       const je = journalEntries.find(e => e.id === ji.journal_entry_id);
-      if (!je) return false;
-      if (je.transaction_id) {
-        const tx = transactions.find(t => t.id === je.transaction_id);
-        return tx && tx.status === 'posted';
-      }
-      return true; // depreciation, period closing, etc.
+      return !!je;
     });
   };
 
@@ -46,6 +56,21 @@ export default function FinancialReports({ state, actions }) {
 
   const priorPeriod = getPriorPeriod(selectedMonth, selectedYear);
 
+  // Helper function to get year and month from date (string or Date object)
+  const getYearMonthFromDate = (date) => {
+    if (!date) return null;
+    let d;
+    if (typeof date === 'string') {
+      d = new Date(date);
+    } else if (date instanceof Date) {
+      d = date;
+    } else {
+      return null;
+    }
+    if (isNaN(d.getTime())) return null;
+    return { year: d.getFullYear(), month: d.getMonth() + 1 };
+  };
+
   // ── Calculate Account Balance for specific month/year (Period flow - e.g. for Laba Rugi) ──
   const getAccountPeriodBalance = (code, m, y) => {
     const coaItem = coa.find(c => c.code === code);
@@ -54,13 +79,10 @@ export default function FinancialReports({ state, actions }) {
     const posted = getPostedJournalItems().filter(ji => {
       const je = journalEntries.find(e => e.id === ji.journal_entry_id);
       if (!je || !je.date) return false;
-      const parts = je.date.split('-');
-      if (parts.length < 2) return false;
-      const jeYear = Number(parts[0]);
-      const jeMonth = Number(parts[1]);
-      return jeMonth === m && jeYear === y;
+      const yearMonth = getYearMonthFromDate(je.date);
+      if (!yearMonth) return false;
+      return yearMonth.month === m && yearMonth.year === y;
     });
-
     const items = posted.filter(ji => ji.account_code === code);
     const debitSum = items.reduce((sum, item) => sum + Number(item.debit || 0), 0);
     const creditSum = items.reduce((sum, item) => sum + Number(item.credit || 0), 0);
@@ -80,14 +102,11 @@ export default function FinancialReports({ state, actions }) {
     const posted = getPostedJournalItems().filter(ji => {
       const je = journalEntries.find(e => e.id === ji.journal_entry_id);
       if (!je || !je.date) return false;
-      const parts = je.date.split('-');
-      if (parts.length < 2) return false;
-      
-      const jeYear = Number(parts[0]);
-      const jeMonth = Number(parts[1]);
+      const yearMonth = getYearMonthFromDate(je.date);
+      if (!yearMonth) return false;
 
-      if (jeYear < y) return true;
-      if (jeYear === y && jeMonth <= m) return true;
+      if (yearMonth.year < y) return true;
+      if (yearMonth.year === y && yearMonth.month <= m) return true;
       return false;
     });
 
@@ -104,11 +123,26 @@ export default function FinancialReports({ state, actions }) {
 
   // ── Calculate Net Income of all Open (unclosed) periods up to selected month/year ──
   const getOpenPeriodNetIncome = (m, y) => {
-    const revenues = coa.filter(c => (c.account_class || '').toLowerCase() === 'revenue');
-    const expenses = coa.filter(c => (c.account_class || '').toLowerCase() === 'expense');
+    const cumulativeItems = getPostedJournalItems().filter(ji => {
+      const je = journalEntries.find(e => e.id === ji.journal_entry_id);
+      if (!je || !je.date) return false;
+      const ym = getYearMonthFromDate(je.date);
+      if (!ym) return false;
+      if (ym.year < y) return true;
+      if (ym.year === y && ym.month <= m) return true;
+      return false;
+    });
 
-    const totalRev = revenues.reduce((sum, r) => sum + getAccountCumulativeBalance(r.code, m, y), 0);
-    const totalExp = expenses.reduce((sum, e) => sum + getAccountCumulativeBalance(e.code, m, y), 0);
+    let totalRev = 0, totalExp = 0;
+    cumulativeItems.forEach(ji => {
+      const code = ji.account_code || '';
+      const num = parseInt(code, 10);
+      const coaItem = coa.find(c => c.code === code);
+      const isRevenue = coaItem ? (coaItem.account_class || '').toLowerCase() === 'revenue' : (num >= 4000 && num < 5000);
+      const isExpense = coaItem ? (coaItem.account_class || '').toLowerCase() === 'expense' : (num >= 5000 && num < 7000);
+      if (isRevenue) totalRev += Number(ji.credit || 0) - Number(ji.debit || 0);
+      if (isExpense) totalExp += Number(ji.debit || 0) - Number(ji.credit || 0);
+    });
 
     return totalRev - totalExp;
   };
@@ -123,13 +157,43 @@ export default function FinancialReports({ state, actions }) {
     return (val >= 0 ? '+' : '') + val.toFixed(1) + '%';
   };
 
-  // ── Laba Rugi Calculations ────────────────────────────────────────────────
+  // ── Laba Rugi Calculations — Direct from journal items (robust, no COA matching needed) ──
   const getIncomeStatementData = (m, y) => {
-    const revenues = coa.filter(c => (c.account_class || '').toLowerCase() === 'revenue');
-    const expenses = coa.filter(c => (c.account_class || '').toLowerCase() === 'expense');
+    // Get all journal items for this period
+    const periodItems = getPostedJournalItems().filter(ji => {
+      const je = journalEntries.find(e => e.id === ji.journal_entry_id);
+      if (!je || !je.date) return false;
+      const ym = getYearMonthFromDate(je.date);
+      return ym && ym.month === m && ym.year === y;
+    });
 
-    const revList = revenues.map(r => ({ ...r, val: getAccountPeriodBalance(r.code, m, y) }));
-    const expList = expenses.map(e => ({ ...e, val: getAccountPeriodBalance(e.code, m, y) }));
+    // Build revenue list from COA (if available) or directly from items
+    const revCodes = new Set(coa.filter(c => (c.account_class || '').toLowerCase() === 'revenue').map(c => c.code));
+    const expCodes = new Set(coa.filter(c => (c.account_class || '').toLowerCase() === 'expense').map(c => c.code));
+
+    // Also include codes by number range as fallback
+    periodItems.forEach(ji => {
+      const code = ji.account_code || '';
+      const num = parseInt(code, 10);
+      if (num >= 4000 && num < 5000) revCodes.add(code);
+      if ((num >= 5000 && num < 7000)) expCodes.add(code);
+    });
+
+    const revList = [...revCodes].map(code => {
+      const coaItem = coa.find(c => c.code === code);
+      const items = periodItems.filter(ji => ji.account_code === code);
+      const creditSum = items.reduce((s, i) => s + Number(i.credit || 0), 0);
+      const debitSum = items.reduce((s, i) => s + Number(i.debit || 0), 0);
+      return { code, name: coaItem?.name || `Akun ${code}`, val: creditSum - debitSum };
+    }).filter(r => r.val !== 0);
+
+    const expList = [...expCodes].map(code => {
+      const coaItem = coa.find(c => c.code === code);
+      const items = periodItems.filter(ji => ji.account_code === code);
+      const debitSum = items.reduce((s, i) => s + Number(i.debit || 0), 0);
+      const creditSum = items.reduce((s, i) => s + Number(i.credit || 0), 0);
+      return { code, name: coaItem?.name || `Akun ${code}`, val: debitSum - creditSum };
+    }).filter(e => e.val !== 0);
 
     const totalRev = revList.reduce((sum, r) => sum + r.val, 0);
     const totalExp = expList.reduce((sum, e) => sum + e.val, 0);
@@ -140,16 +204,38 @@ export default function FinancialReports({ state, actions }) {
   const currIS = getIncomeStatementData(selectedMonth, selectedYear);
   const priorIS = getIncomeStatementData(priorPeriod.month, priorPeriod.year);
 
-  // ── Neraca Saldo Calculations ─────────────────────────────────────────────
+  // ── Neraca Saldo Calculations — Direct from journal items ─────────────
   const getTrialBalanceData = (m, y) => {
-    const list = coa.map(c => {
-      const bal = getAccountCumulativeBalance(c.code, m, y);
-      return {
-        ...c,
-        debit: c.normal_balance === 'Debit' ? Math.max(0, bal) : Math.max(0, -bal),
-        credit: c.normal_balance === 'Credit' ? Math.max(0, bal) : Math.max(0, -bal),
-      };
+    // Collect all account codes from COA and journal items
+    const allCodes = new Set(coa.map(c => c.code));
+    const cumulativeItems = getPostedJournalItems().filter(ji => {
+      const je = journalEntries.find(e => e.id === ji.journal_entry_id);
+      if (!je || !je.date) return false;
+      const ym = getYearMonthFromDate(je.date);
+      if (!ym) return false;
+      if (ym.year < y) return true;
+      if (ym.year === y && ym.month <= m) return true;
+      return false;
     });
+    cumulativeItems.forEach(ji => { if (ji.account_code) allCodes.add(ji.account_code); });
+
+    const list = [...allCodes].map(code => {
+      const coaItem = coa.find(c => c.code === code);
+      const items = cumulativeItems.filter(ji => ji.account_code === code);
+      const debitSum = items.reduce((s, i) => s + Number(i.debit || 0), 0);
+      const creditSum = items.reduce((s, i) => s + Number(i.credit || 0), 0);
+      const normalBal = coaItem?.normal_balance || (parseInt(code, 10) < 2000 ? 'Debit' : 'Credit');
+      const bal = normalBal === 'Debit' ? debitSum - creditSum : creditSum - debitSum;
+      return {
+        code,
+        name: coaItem?.name || `Akun ${code}`,
+        account_class: coaItem?.account_class || '',
+        normal_balance: normalBal,
+        debit: normalBal === 'Debit' ? Math.max(0, bal) : Math.max(0, -bal),
+        credit: normalBal === 'Credit' ? Math.max(0, bal) : Math.max(0, -bal),
+      };
+    }).filter(c => c.debit > 0 || c.credit > 0);
+
     const totalDeb = list.reduce((sum, c) => sum + c.debit, 0);
     const totalCred = list.reduce((sum, c) => sum + c.credit, 0);
     return { list, totalDeb, totalCred, balanced: Math.abs(totalDeb - totalCred) < 0.01 };
@@ -157,69 +243,67 @@ export default function FinancialReports({ state, actions }) {
 
   const currTB = getTrialBalanceData(selectedMonth, selectedYear);
 
-  // ── Neraca Calculations ───────────────────────────────────────────────────
+  // ── Neraca Calculations — Direct from journal items ─────────────────────
   const getBalanceSheetData = (m, y, netIncomeFromIS) => {
-    // 1. Current Assets
-    const currentAssetsList = coa
-      .filter(c => c.account_class === 'asset' && (c.sub_classification === 'Current Asset' || c.sub_classification === 'Tax'))
-      .map(c => ({
-        code: c.code,
-        name: c.name,
-        val: getAccountCumulativeBalance(c.code, m, y)
-      }));
-    const totalCurrentAssets = currentAssetsList.reduce((sum, a) => sum + a.val, 0);
+    const cumulativeItems = getPostedJournalItems().filter(ji => {
+      const je = journalEntries.find(e => e.id === ji.journal_entry_id);
+      if (!je || !je.date) return false;
+      const ym = getYearMonthFromDate(je.date);
+      if (!ym) return false;
+      if (ym.year < y) return true;
+      if (ym.year === y && ym.month <= m) return true;
+      return false;
+    });
 
-    // 2. Fixed Assets
-    const fixedAssetsList = coa.filter(c => c.account_class === 'asset' && c.sub_classification === 'Fixed Asset');
-    const fixedAssetVal = fixedAssetsList.reduce((sum, a) => sum + getAccountCumulativeBalance(a.code, m, y), 0);
+    const calcBal = (code) => {
+      const coaItem = coa.find(c => c.code === code);
+      const items = cumulativeItems.filter(ji => ji.account_code === code);
+      const dS = items.reduce((s, i) => s + Number(i.debit || 0), 0);
+      const cS = items.reduce((s, i) => s + Number(i.credit || 0), 0);
+      const nb = coaItem?.normal_balance || (parseInt(code, 10) < 2000 ? 'Debit' : 'Credit');
+      return nb === 'Debit' ? dS - cS : cS - dS;
+    };
 
-    // 3. Contra Assets (Accumulated Depreciation)
-    const contraAssetsList = coa.filter(c => c.account_class === 'asset' && c.sub_classification === 'Contra Asset');
-    const accumDepVal = contraAssetsList.reduce((sum, a) => sum + getAccountCumulativeBalance(a.code, m, y), 0);
+    const classify = (code) => {
+      const c = coa.find(x => x.code === code);
+      if (c) return { cls: c.account_class, sub: c.sub_classification, role: c.system_role };
+      const n = parseInt(code, 10);
+      if (n >= 1000 && n < 1200) return { cls: 'asset', sub: 'Current Asset', role: null };
+      if (n >= 1200 && n < 1260) return { cls: 'asset', sub: 'Fixed Asset', role: null };
+      if (n >= 1260 && n < 1300) return { cls: 'asset', sub: 'Contra Asset', role: null };
+      if (n >= 1300 && n < 2000) return { cls: 'asset', sub: 'Current Asset', role: null };
+      if (n >= 2000 && n < 2200) return { cls: 'liability', sub: 'Current Liability', role: null };
+      if (n >= 2200 && n < 3000) return { cls: 'liability', sub: 'Long-Term Liability', role: null };
+      if (n >= 3000 && n < 4000) return { cls: 'equity', sub: 'Equity', role: null };
+      return { cls: 'unknown', sub: '', role: null };
+    };
 
+    const allCodes = new Set(coa.map(c => c.code));
+    cumulativeItems.forEach(ji => { if (ji.account_code) allCodes.add(ji.account_code); });
+
+    const currentAssetsList = [...allCodes].filter(c => { const { cls, sub } = classify(c); return cls === 'asset' && (sub === 'Current Asset' || sub === 'Tax'); }).map(c => ({ code: c, name: coa.find(x => x.code === c)?.name || `Akun ${c}`, val: calcBal(c) }));
+    const totalCurrentAssets = currentAssetsList.reduce((s, a) => s + a.val, 0);
+
+    const fixedAssetVal = [...allCodes].filter(c => { const { cls, sub } = classify(c); return cls === 'asset' && sub === 'Fixed Asset'; }).reduce((s, c) => s + calcBal(c), 0);
+    const accumDepVal = [...allCodes].filter(c => { const { cls, sub } = classify(c); return cls === 'asset' && sub === 'Contra Asset'; }).reduce((s, c) => s + calcBal(c), 0);
     const bookValue = fixedAssetVal - accumDepVal;
     const totalAssets = totalCurrentAssets + bookValue;
 
-    // 4. Liabilities
-    const liabilitiesList = coa
-      .filter(c => c.account_class === 'liability')
-      .map(c => ({
-        code: c.code,
-        name: c.name,
-        val: getAccountCumulativeBalance(c.code, m, y)
-      }));
-    const totalLiabilities = liabilitiesList.reduce((sum, l) => sum + l.val, 0);
+    const liabilitiesList = [...allCodes].filter(c => classify(c).cls === 'liability').map(c => ({ code: c, name: coa.find(x => x.code === c)?.name || `Akun ${c}`, val: calcBal(c) }));
+    const totalLiabilities = liabilitiesList.reduce((s, l) => s + l.val, 0);
 
-    // 5. Equity
     const retainedEarningsCode = coa.find(c => c.system_role === 'default_retained_earnings')?.code || '3020';
-    const retainedEarningsVal = getAccountCumulativeBalance(retainedEarningsCode, m, y);
+    const retainedEarningsVal = calcBal(retainedEarningsCode);
     const currentNetIncomeVal = netIncomeFromIS - retainedEarningsVal;
 
-    const equityList = coa
-      .filter(c => c.account_class === 'equity' && c.system_role !== 'default_retained_earnings' && c.system_role !== 'default_income_summary')
-      .map(c => ({
-        code: c.code,
-        name: c.name,
-        val: getAccountCumulativeBalance(c.code, m, y)
-      }));
-    const ownerEquityVal = equityList.reduce((sum, e) => sum + e.val, 0);
-
+    const equityList = [...allCodes].filter(c => { const { cls, role } = classify(c); return cls === 'equity' && role !== 'default_retained_earnings' && role !== 'default_income_summary'; }).map(c => ({ code: c, name: coa.find(x => x.code === c)?.name || `Akun ${c}`, val: calcBal(c) }));
+    const ownerEquityVal = equityList.reduce((s, e) => s + e.val, 0);
     const totalEquity = ownerEquityVal + retainedEarningsVal + currentNetIncomeVal;
 
     return {
-      currentAssetsList,
-      totalCurrentAssets,
-      fixedAssetVal,
-      accumDepVal,
-      bookValue,
-      totalAssets,
-      liabilitiesList,
-      totalLiabilities,
-      ownerEquityVal,
-      equityList,
-      retainedEarningsVal,
-      currentNetIncomeVal,
-      totalEquity,
+      currentAssetsList, totalCurrentAssets, fixedAssetVal, accumDepVal, bookValue, totalAssets,
+      liabilitiesList, totalLiabilities, ownerEquityVal, equityList, retainedEarningsVal,
+      currentNetIncomeVal, totalEquity,
       balanced: Math.abs(totalAssets - (totalLiabilities + totalEquity)) < 0.01
     };
   };
@@ -326,8 +410,9 @@ export default function FinancialReports({ state, actions }) {
             </select>
 
             <select value={selectedYear} onChange={(e) => setSelectedYear(Number(e.target.value))} style={{ fontSize: '13px', padding: '6px 8px' }}>
-              <option value="2026">2026</option>
-              <option value="2027">2027</option>
+              {(availableYears.length ? availableYears : [defaultYear]).map(year => (
+                <option key={year} value={year}>{year}</option>
+              ))}
             </select>
           </div>
 
@@ -338,6 +423,10 @@ export default function FinancialReports({ state, actions }) {
 
           <button className="btn btn-outline" onClick={exportToCSV} style={{ padding: '6px 12px', fontSize: '13px' }}>
             <FileSpreadsheet size={14} style={{ marginRight: '6px' }} /> Ekspor CSV
+          </button>
+
+          <button className="btn btn-outline" onClick={async () => { await actions.loadAll(); }} style={{ padding: '6px 12px', fontSize: '13px' }} title="Refresh data dari database">
+            <RefreshCw size={14} style={{ marginRight: '6px' }} /> Refresh
           </button>
 
           <button className="btn btn-primary" onClick={() => window.print()} style={{ padding: '6px 12px', fontSize: '13px' }}>
@@ -361,7 +450,7 @@ export default function FinancialReports({ state, actions }) {
 
       {/* ── Print Header (Only visible on print) ── */}
       <div className="print-only" style={{ textAlign: 'center', marginBottom: '2rem', borderBottom: '2px solid #000', paddingBottom: '1rem' }}>
-        <h1 style={{ margin: '0 0 0.5rem 0', fontSize: '24px' }}>Sorgumology</h1>
+        <h1 style={{ margin: '0 0 0.5rem 0', fontSize: '24px' }}>{state.companySettings?.company_name || 'Sorgumology'}</h1>
         <h2 style={{ margin: '0 0 0.25rem 0', fontSize: '18px' }}>
           {activeReport === 'labarugi' && 'LAPORAN LABA RUGI'}
           {activeReport === 'neracasaldo' && 'LAPORAN NERACA SALDO'}

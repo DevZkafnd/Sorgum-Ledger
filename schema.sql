@@ -449,11 +449,12 @@ create policy anyone_insert_audit on public.audit_logs
 -- ─────────────────────────────────────────────────────────────────────────────
 
 -- Policies for coa
-create policy coa_read_all on public.coa 
+-- COA is global (no company_id) - shared across all companies
+create policy coa_read_all on public.coa
     for select to authenticated 
-    using (company_id = 'c0000000-0000-0000-0000-000000000000'); -- Global read access for standard COA
+    using (true); -- Global read access for standard COA
 
-create policy coa_write_owner_manager on public.coa 
+create policy coa_write_owner_manager on public.coa
     for all to authenticated 
     using (public.get_user_role() in ('owner', 'manager'));
 
@@ -620,9 +621,40 @@ create trigger trg_prevent_modification_on_closed_item
 
 create index if not exists idx_journal_items_account_code_entry on public.journal_items(account_code, journal_entry_id);
 create index if not exists idx_journal_entries_company_date on public.journal_entries(company_id, date);
-create index if not exists idx_coa_company_role on public.coa(company_id, system_role);
+create index if not exists idx_coa_role on public.coa(system_role);
 create index if not exists idx_transactions_company_status on public.transactions(company_id, status);
 create index if not exists idx_inventory_company_sku on public.inventory(company_id, sku);
+
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Supabase Storage: Company Logos Bucket
+-- Run this in the Supabase SQL Editor after creating the schema above.
+-- (Or create the bucket manually in Supabase Dashboard > Storage)
+-- ─────────────────────────────────────────────────────────────────────────────
+
+-- Create storage bucket for company logos (public so images can be served)
+insert into storage.buckets (id, name, public)
+values ('company-logos', 'company-logos', true)
+on conflict (id) do nothing;
+
+-- Allow authenticated users to upload their own logos
+create policy "Authenticated users can upload logos"
+on storage.objects for insert to authenticated
+with check (bucket_id = 'company-logos');
+
+-- Allow anyone to view logos (public bucket)
+create policy "Anyone can view logos"
+on storage.objects for select to public
+using (bucket_id = 'company-logos');
+
+-- Allow users to update/delete their own logos
+create policy "Users can update own logos"
+on storage.objects for update to authenticated
+using (bucket_id = 'company-logos');
+
+create policy "Users can delete own logos"
+on storage.objects for delete to authenticated
+using (bucket_id = 'company-logos');
 
 
 -- ─────────────────────────────────────────────────────────────────────────────

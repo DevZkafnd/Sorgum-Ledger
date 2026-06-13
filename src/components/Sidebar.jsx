@@ -1,6 +1,6 @@
 import { LayoutDashboard, Receipt, BookOpen, Package, HardDrive, FileSpreadsheet, Lock, Settings, LogOut, User } from 'lucide-react';
 
-export default function Sidebar({ activeTab, setActiveTab, user, isDemoMode, signOut, lowStockCount, changeDemoRole, companySettings }) {
+export default function Sidebar({ activeTab, setActiveTab, user, signOut, lowStockCount, companySettings }) {
   const menuItems = [
     { id: 'dashboard',    label: 'Dashboard',         icon: <LayoutDashboard size={20} /> },
     { id: 'transactions', label: 'Transaksi',         icon: <Receipt size={20} /> },
@@ -12,18 +12,6 @@ export default function Sidebar({ activeTab, setActiveTab, user, isDemoMode, sig
     { id: 'settings',     label: 'Pengaturan',        icon: <Settings size={20} /> },
   ];
 
-  const roleLabels = {
-    owner: 'Owner',
-    manager: 'Manager',
-    staff: 'Staff Keuangan',
-  };
-
-  const roleColors = {
-    owner: 'var(--color-danger)',
-    manager: 'var(--color-primary)',
-    staff: 'var(--color-success)',
-  };
-
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
@@ -32,15 +20,12 @@ export default function Sidebar({ activeTab, setActiveTab, user, isDemoMode, sig
         ) : (
           <span className="brand-logo" style={{ marginRight: '8px' }}>🌾</span>
         )}
-        <span className="brand-title">SorgumLedger</span>
+        <span className="brand-title">{companySettings?.company_name || 'SorgumLedger'}</span>
       </div>
 
       <nav className="sidebar-nav">
         <ul>
-          {menuItems.filter(item => {
-            if (item.id === 'closing' && user?.role !== 'owner') return false;
-            return true;
-          }).map(item => (
+          {menuItems.map(item => (
             <li key={item.id}>
               <button
                 className={`nav-link ${activeTab === item.id ? 'active' : ''}`}
@@ -63,13 +48,13 @@ export default function Sidebar({ activeTab, setActiveTab, user, isDemoMode, sig
             <User size={16} />
           </div>
           <div className="sidebar-user-info">
-            <span className="sidebar-user-name" title={user?.email || 'demo@sorgum.local'}>
-              {user?.email || 'demo@sorgum.local'}
+            <span className="sidebar-user-name" title={user?.email || 'Administrator'}>
+              {user?.email || 'Administrator'}
             </span>
             <span
               className="sidebar-user-role"
               style={{
-                backgroundColor: roleColors[user?.role] || 'var(--color-muted)',
+                backgroundColor: 'var(--color-primary)',
                 color: '#fff',
                 padding: '2px 6px',
                 borderRadius: '4px',
@@ -81,37 +66,10 @@ export default function Sidebar({ activeTab, setActiveTab, user, isDemoMode, sig
                 width: 'fit-content'
               }}
             >
-              {roleLabels[user?.role] || 'Staff'}
+              {user?.role?.toUpperCase() || 'ADMINISTRATOR'}
             </span>
           </div>
         </div>
-
-        {isDemoMode && (
-          <div className="demo-role-switcher" style={{ marginTop: '1rem', padding: '0 0.5rem' }}>
-            <label style={{ fontSize: '11px', color: 'var(--color-text-muted)', display: 'block', marginBottom: '0.25rem' }}>
-              Mode Demo — Ganti Peran:
-            </label>
-            <select
-              value={user?.role || 'staff'}
-              onChange={(e) => changeDemoRole(e.target.value)}
-              style={{
-                width: '100%',
-                background: 'var(--bg-input)',
-                color: 'var(--text-primary)',
-                border: '1px solid var(--border)',
-                borderRadius: '6px',
-                padding: '6px 8px',
-                fontSize: '12px',
-                cursor: 'pointer',
-                outline: 'none',
-              }}
-            >
-              <option value="owner">Owner (Semua Akses)</option>
-              <option value="manager">Manager (Approve & Post)</option>
-              <option value="staff">Staff Keuangan (Input & Draft)</option>
-            </select>
-          </div>
-        )}
 
         <button className="btn btn-outline btn-block" onClick={signOut} style={{ marginTop: '1rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}>
           <LogOut size={16} />

@@ -4,9 +4,16 @@ import { Plus, RefreshCw, AlertTriangle, X, Check } from 'lucide-react';
 
 export default function Inventory({ state, actions }) {
   const { inventory, user } = state;
-  const { addInventoryItem, adjustStock } = actions;
+  const { addInventoryItem, adjustStock, loadAll } = actions;
   const userRole = user?.role || 'staff';
   const isStaff = userRole === 'staff';
+  const [refreshing, setRefreshing] = useState(false);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    await loadAll();
+    setRefreshing(false);
+  };
 
   // Modals Visibility
   const [showAddModal, setShowAddModal] = useState(false);
@@ -115,11 +122,19 @@ export default function Inventory({ state, actions }) {
         <div>
           <h2 style={{ margin: 0 }}>Gudang & Inventori Barang</h2>
           <p style={{ color: 'var(--color-text-muted)', margin: '0.25rem 0 0 0' }}>
-            Manajemen stok bahan baku produksi dan hasil produk jadi siap jual Sorgumology.
+            Manajemen stok bahan baku produksi dan hasil produk jadi siap jual {state.companySettings?.company_name || 'perusahaan'}.
           </p>
         </div>
 
         <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <button 
+            className="btn btn-outline" 
+            onClick={handleRefresh}
+            disabled={refreshing}
+            title="Refresh data dari database"
+          >
+            <RefreshCw size={14} style={{ marginRight: '6px', animation: refreshing ? 'spin 1s linear infinite' : 'none' }} /> {refreshing ? 'Memuat...' : 'Refresh'}
+          </button>
           <button 
             className="btn btn-outline" 
             onClick={() => { setModalError(''); setShowAdjustModal(true); }}

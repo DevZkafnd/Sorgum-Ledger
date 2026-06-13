@@ -1,10 +1,11 @@
 import { useState, useEffect } from 'react';
 import { formatRp, formatDate, getCoaByRole } from '../App';
-import { Plus, Check, ShieldAlert, ArrowRight, Edit, FileText, Lock } from 'lucide-react';
+import { Plus, Check, ArrowRight, Edit, FileText, Lock, Upload } from 'lucide-react';
+import ExcelUpload from './ExcelUpload';
 
 export default function Transactions({ state, actions }) {
   const { coa, inventory, transactions, user } = state;
-  const { addTransaction, updateTransactionStatus, isPeriodClosed } = actions;
+  const { addTransaction, updateTransactionStatus, editTransaction, deleteTransaction, isPeriodClosed, loadAll } = actions;
 
   // Form State
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
@@ -18,30 +19,18 @@ export default function Transactions({ state, actions }) {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [loadingId, setLoadingId] = useState(null);
-
-  const handleUpdateStatus = async (txId, newStatus) => {
-    setLoadingId(txId);
-    setError('');
-    setSuccess('');
-    try {
-      await updateTransactionStatus(txId, newStatus);
-      setSuccess(`Status transaksi berhasil diperbarui.`);
-    } catch (err) {
-      setError(err.message || 'Gagal mengubah status transaksi.');
-    } finally {
-      setLoadingId(null);
-    }
-  };
-
+  const [showExcelUpload, setShowExcelUpload] = useState(false);
+  const [editingTransaction, setEditingTransaction] = useState(null);
+  
   // Table Filters State
   const [filterType, setFilterType] = useState('All');
   const [filterStatus, setFilterStatus] = useState('All');
-
+  
   // Role management
   const userRole = user?.role || 'staff';
   const isStaff = userRole === 'staff';
   const isManagerOrOwner = userRole === 'manager' || userRole === 'owner';
-
+  
   // Adjust default form status on component load or role change
   useEffect(() => {
     if (isStaff) {
@@ -50,24 +39,57 @@ export default function Transactions({ state, actions }) {
       setStatus('posted');
     }
   }, [userRole]);
-
+  
   // Resolve dynamic COA codes
-  const cashPrimaryCode = getCoaByRole(coa, 'default_cash_account') || '1010';
-  const salesPrimaryCode = getCoaByRole(coa, 'default_sales_account') || '4010';
-  const inventoryRawCode = getCoaByRole(coa, 'default_inventory_raw_account') || '1060';
-  const inventoryFinishedCode = getCoaByRole(coa, 'default_inventory_finished_account') || '1050';
-  const payablePrimaryCode = getCoaByRole(coa, 'default_payable_account') || '2010';
-  const receivablePrimaryCode = getCoaByRole(coa, 'default_receivable_account') || '1030';
-
+  const cashPrimaryCode = getCoaByRole(coa, 'default_cash_account');
+  const salesPrimaryCode = getCoaByRole(coa, 'default_sales_account');
+  const inventoryRawCode = getCoaByRole(coa, 'default_inventory_raw_account');
+  const inventoryFinishedCode = getCoaByRole(coa, 'default_inventory_finished_account');
+  const payablePrimaryCode = getCoaByRole(coa, 'default_payable_account');
+  const receivablePrimaryCode = getCoaByRole(coa, 'default_receivable_account');
+  
   // Handle category changes and set default code
-  const categoryOptions = coa.filter(item => {
-    if (item.behaviors?.can_pay === true) return false;
-    if (type === 'Pemasukan') {
-      return item.account_class === 'revenue' || item.account_class === 'equity' || item.code === receivablePrimaryCode;
+  const categoryOptions = coa; // All COA options - no filter!
+  
+  // Populate form when editing
+  useEffect(() => {
+    if (editingTransaction) {
+      setDate(editingTransaction.date);
+      setType(editingTransaction.type);
+      setCategoryCode(editingTransaction.category_code);
+      setNominal(String(editingTransaction.nominal));
+      setDescription(editingTransaction.description);
+      setProductSku(editingTransaction.product_sku || '');
+      setQuantity(String(editingTransaction.quantity || '0'));
+      setStatus(editingTransaction.status);
     } else {
-      return item.account_class === 'expense' || item.behaviors?.affects_stock === true || item.code === payablePrimaryCode;
+      // Reset form to default
+      setDate(new Date().toISOString().split('T')[0]);
+      setType('Pemasukan');
+      setNominal('');
+      setDescription('');
+      setProductSku('');
+      setQuantity('');
+      setStatus('posted');
     }
-  });
+  }, [editingTransaction, categoryOptions]);
+  
+  const handleUpdateStatus = async (txId, newStatus) => {
+    setLoadingId(txId);
+    setError('');
+    setSuccess('');
+    try {
+      await updateTransactionStatus(txId, newStatus);
+      if (newStatus === 'posted') {
+        await loadAll(); // Full reload after posting to sync all features
+      }
+      setSuccess(`Status transaksi berhasil diperbarui.`);
+    } catch (err) {
+      setError(err.message || 'Gagal mengubah status transaksi.');
+    } finally {
+      setLoadingId(null);
+    }
+  };
 
   useEffect(() => {
     if (categoryOptions.length > 0) {
@@ -98,25 +120,63 @@ export default function Transactions({ state, actions }) {
       return;
     }
 
-    try {
-      await addTransaction({
-        date,
-        type,
-        category_code: categoryCode,
-        nominal: Number(nominal),
-        description,
-        product_sku: (categoryCode === salesPrimaryCode || categoryCode === inventoryRawCode || categoryCode === inventoryFinishedCode) ? productSku : '',
-        quantity: (categoryCode === salesPrimaryCode || categoryCode === inventoryRawCode || categoryCode === inventoryFinishedCode) ? Number(quantity) : 0,
-        status: isStaff ? (status === 'posted' || status === 'approved' ? 'draft' : status) : status,
-      });
+    if (!categoryCode) {
+      setError('Kategori Akun COA harus dipilih!');
+      return;
+    }
 
-      setSuccess('Transaksi berhasil disimpan!');
-      // Reset fields
-      setNominal('');
-      setDescription('');
-      setProductSku('');
-      setQuantity('');
+    if (!description) {
+      setError('Keterangan harus diisi!');
+      return;
+    }
+
+    if (!nominal || Number(nominal) <= 0) {
+      setError('Nominal harus diisi dan lebih dari 0!');
+      return;
+    }
+
+    try {
+      if (editingTransaction) {
+        // Edit existing transaction
+        await editTransaction(editingTransaction.id, {
+          date, type, category_code: categoryCode, nominal, description,
+          product_sku: (categoryCode === salesPrimaryCode || categoryCode === inventoryRawCode || categoryCode === inventoryFinishedCode) ? productSku : '',
+          quantity: (categoryCode === salesPrimaryCode || categoryCode === inventoryRawCode || categoryCode === inventoryFinishedCode) ? Number(quantity) : 0,
+          status: isStaff ? (status === 'posted' || status === 'approved' ? 'draft' : status) : status,
+        });
+        setSuccess('✅ Transaksi berhasil diedit!');
+        setEditingTransaction(null);
+        // Reset all fields
+        setDate(new Date().toISOString().split('T')[0]);
+        setType('Pemasukan');
+        setNominal('');
+        setDescription('');
+        setProductSku('');
+        setQuantity('');
+        setStatus('posted');
+      } else {
+        // Add new transaction
+        await addTransaction({
+          date, type, category_code: categoryCode, nominal, description,
+          product_sku: (categoryCode === salesPrimaryCode || categoryCode === inventoryRawCode || categoryCode === inventoryFinishedCode) ? productSku : '',
+          quantity: (categoryCode === salesPrimaryCode || categoryCode === inventoryRawCode || categoryCode === inventoryFinishedCode) ? Number(quantity) : 0,
+          status: isStaff ? 'draft' : status,
+        });
+        // Auto-sync: reload all data after posting to update Dashboard, Ledger, Reports
+        const finalStatus = isStaff ? 'draft' : status;
+        if (finalStatus === 'posted') {
+          await loadAll();
+        }
+        setSuccess('✅ Transaksi berhasil disimpan!');
+        // Reset fields
+        setNominal('');
+        setDescription('');
+        setProductSku('');
+        setQuantity('');
+      }
+      
     } catch (err) {
+      console.error('Error submitting form:', err);
       setError(err.message || 'Gagal menyimpan transaksi.');
     }
   };
@@ -163,6 +223,99 @@ export default function Transactions({ state, actions }) {
 
   const previewLines = getJournalPreview();
 
+  // ── Excel Import Handler ──────────────────────────────────────────────────
+  const handleExcelImport = async (transactionsToImport, onProgress) => {
+    let successCount = 0;
+    let skipCount = 0; // Count skipped duplicates
+    let errorCount = 0;
+    const errors = [];
+    const total = transactionsToImport.length;
+    
+    // Create a unique key for each transaction using all relevant fields
+    const getTransactionKey = (tx) => {
+      // If we have journal items, use a more precise key
+      if (tx.items || tx.journalItems) {
+        const itemsKey = JSON.stringify((tx.items || tx.journalItems).map(i => ({
+          account_code: i.accountCode || i.account_code,
+          debit: i.debit,
+          credit: i.credit
+        })));
+        return `${tx.date}-${tx.type}-${tx.description}-${tx.nominal}-${itemsKey}`;
+      }
+      // Otherwise use basic fields
+      return `${tx.date}-${tx.type}-${tx.description}-${tx.nominal}-${tx.category_code}`;
+    };
+    
+    // Create a set of existing transaction keys
+    const existingTransactionKeys = new Set(
+      transactions.map(getTransactionKey)
+    );
+
+    for (let i = 0; i < transactionsToImport.length; i++) {
+      const tx = transactionsToImport[i];
+      
+      // Generate a key for the current transaction
+      const txKey = getTransactionKey(tx);
+      
+      // Check if transaction already exists
+      if (existingTransactionKeys.has(txKey)) {
+        skipCount++;
+        // Update progress
+        if (onProgress) {
+          onProgress(i + 1, total);
+        }
+        continue;
+      }
+      
+      try {
+        await addTransaction({
+          date: tx.date,
+          type: tx.type,
+          category_code: tx.category_code,
+          nominal: tx.nominal,
+          description: tx.description,
+          product_sku: tx.product_sku,
+          quantity: tx.quantity,
+          status: isStaff ? 'draft' : 'posted',
+          journalItems: tx.items || tx.journalItems, // Pass custom journal items
+        });
+        successCount++;
+        // Add the new transaction's key to the set to prevent duplicates in the same import batch
+        existingTransactionKeys.add(txKey);
+      } catch (err) {
+        errorCount++;
+        errors.push(`${tx.description}: ${err.message}`);
+      }
+      
+      // Update progress setiap 1 transaksi
+      if (onProgress) {
+        onProgress(i + 1, total);
+      }
+    }
+
+    // After batch import, refresh all data from database so
+    // Dashboard, Buku Besar, Inventory, and Laporan Keuangan auto-update.
+    if (successCount > 0 && loadAll) {
+      try {
+        await loadAll();
+      } catch (reloadErr) {
+        console.error('Error refreshing data after import:', reloadErr);
+      }
+    }
+
+    // Build result message
+    const resultMessage = `Import selesai: ${successCount} sukses, ${skipCount} dilewati (duplikat), ${errorCount} gagal.`;
+    
+    // Only throw an error if there are actual failures AND no successes
+    // If there are successes or just skips, no error
+    if (errorCount > 0 && successCount === 0) {
+      throw new Error(`${resultMessage} Errors: ${errors.join(', ')}`);
+    }
+    
+    // Return result message so parent component can display it
+    return resultMessage;
+  };
+
   // ── Filters & Search ──────────────────────────────────────────────────────
   const filteredTx = transactions.filter(t => {
     if (filterType !== 'All' && t.type !== filterType) return false;
@@ -172,17 +325,54 @@ export default function Transactions({ state, actions }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
-      <div>
-        <h2 style={{ margin: 0 }}>Input Transaksi Keuangan</h2>
-        <p style={{ color: 'var(--color-text-muted)', margin: '0.25rem 0 0 0' }}>
-          Gunakan formulir ini untuk merekam transaksi dan memantau status persetujuan internal.
-        </p>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <h2 style={{ margin: 0 }}>Input Transaksi Keuangan</h2>
+          <p style={{ color: 'var(--color-text-muted)', margin: '0.25rem 0 0 0' }}>
+            Gunakan formulir ini untuk merekam transaksi dan memantau status persetujuan internal.
+          </p>
+        </div>
+        <button 
+          onClick={() => setShowExcelUpload(true)}
+          className="btn"
+          style={{
+            background: '#10b981',
+            color: 'white',
+            border: 'none',
+            padding: '10px 20px',
+            borderRadius: 6,
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontWeight: 500,
+          }}
+        >
+          <Upload size={18} />
+          Upload Excel
+        </button>
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '1.5rem', alignItems: 'start' }}>
         {/* Form Card */}
-        <div className="card glass-panel" style={{ padding: '1.5rem' }}>
-          <h4 style={{ margin: '0 0 1.25rem 0' }}>Formulir Pencatatan</h4>
+        <div className="card glass-panel" style={{ padding: '1.5rem', borderLeft: editingTransaction ? '4px solid var(--color-warning)' : 'none' }}>
+          <h4 style={{ margin: '0 0 1.25rem 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            {editingTransaction ? '✏️ Edit Transaksi' : '📝 Formulir Pencatatan'}
+            {editingTransaction && (
+              <button 
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => {
+                  setEditingTransaction(null);
+                  setError('');
+                  setSuccess('');
+                }}
+                style={{ fontSize: '0.875rem', padding: '0.25rem 0.75rem' }}
+              >
+                ❌ Batal Edit
+              </button>
+            )}
+          </h4>
           
           {error && <div className="alert alert-danger" style={{ marginBottom: '1rem' }}>⚠️ {error}</div>}
           {success && <div className="alert alert-success" style={{ marginBottom: '1rem' }}>✅ {success}</div>}
@@ -208,7 +398,7 @@ export default function Transactions({ state, actions }) {
                 <select value={categoryCode} onChange={(e) => setCategoryCode(e.target.value)} required>
                   {categoryOptions.map(cat => (
                     <option key={cat.code} value={cat.code}>
-                      {cat.code} - {cat.name} ({cat.classification})
+                      {cat.code} - {cat.name} ({cat.sub_classification || cat.account_class})
                     </option>
                   ))}
                 </select>
@@ -295,7 +485,15 @@ export default function Transactions({ state, actions }) {
             </div>
 
             <button type="submit" className="btn btn-primary btn-block" style={{ marginTop: '0.5rem' }}>
-              <Plus size={16} /> Simpan Transaksi
+              {editingTransaction ? (
+                <>
+                  <Edit size={16} /> Simpan Perubahan
+                </>
+              ) : (
+                <>
+                  <Plus size={16} /> Simpan Transaksi
+                </>
+              )}
             </button>
           </form>
         </div>
@@ -405,9 +603,9 @@ export default function Transactions({ state, actions }) {
                   const colorStyle = statusColors[t.status] || statusColors.draft;
 
                   // Audit details compilation
-                  const creatorEmail = state.users.find(u => u.id === t.created_by)?.email || 'demo@sorgum.local';
-                  const approverEmail = t.approved_by ? (state.users.find(u => u.id === t.approved_by)?.email || 'manager@sorgum.local') : '';
-                  const posterEmail = t.posted_by ? (state.users.find(u => u.id === t.posted_by)?.email || 'manager@sorgum.local') : '';
+                  const creatorEmail = state.users.find(u => u.id === t.created_by)?.email || '-';
+                  const approverEmail = t.approved_by ? (state.users.find(u => u.id === t.approved_by)?.email || '-') : '';
+                  const posterEmail = t.posted_by ? (state.users.find(u => u.id === t.posted_by)?.email || '-') : '';
 
                   return (
                     <tr key={t.id}>
@@ -456,6 +654,49 @@ export default function Transactions({ state, actions }) {
                             </span>
                           ) : (
                             <>
+                              {/* Edit Button - Always show for owners/managers, or if you created it */}
+                              {!isStaff || t.created_by === user?.id ? (
+                                <button 
+                                  className="btn btn-outline" 
+                                  style={{ padding: '0.25rem 0.75rem', fontSize: '0.75rem' }}
+                                  onClick={() => {
+                                    setEditingTransaction(t);
+                                    // Scroll to form
+                                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                                  }}
+                                  disabled={loadingId === t.id}
+                                >
+                                  <Edit size={14} /> Edit
+                                </button>
+                              ) : null}
+                              {/* Delete Button - Always show for owners/managers, or if you created it */}
+                              {!isStaff || t.created_by === user?.id ? (
+                                <button 
+                                  className="btn" 
+                                  style={{ 
+                                    padding: '0.25rem 0.75rem', 
+                                    fontSize: '0.75rem', 
+                                    backgroundColor: 'var(--color-danger)', 
+                                    borderColor: 'var(--color-danger)' 
+                                  }}
+                                  onClick={async () => {
+                                    if (confirm(`Apakah Anda yakin ingin menghapus transaksi "${t.description}"?`)) {
+                                      setLoadingId(t.id);
+                                      try {
+                                        await deleteTransaction(t.id);
+                                        setSuccess('Transaksi berhasil dihapus!');
+                                      } catch (err) {
+                                        setError(err.message || 'Gagal menghapus transaksi!');
+                                      } finally {
+                                        setLoadingId(null);
+                                      }
+                                    }
+                                  }}
+                                  disabled={loadingId === t.id}
+                                >
+                                  Hapus
+                                </button>
+                              ) : null}
                               {t.status === 'draft' && (!isStaff || t.created_by === user?.id) && (
                                 <button 
                                   className="btn btn-outline" 
@@ -519,6 +760,16 @@ export default function Transactions({ state, actions }) {
           </table>
         </div>
       </div>
+
+      {/* Excel Upload Modal */}
+      {showExcelUpload && (
+        <ExcelUpload
+          isOpen={showExcelUpload}
+          onImport={handleExcelImport}
+          onClose={() => setShowExcelUpload(false)}
+          coa={coa}
+        />
+      )}
     </div>
   );
 }

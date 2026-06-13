@@ -1,17 +1,14 @@
 import { formatRp, MONTH_NAMES, getCoaByRole } from '../App';
-import { ArrowUpRight, ArrowDownRight, Activity, Wallet, ShoppingBag, Landmark, ShieldAlert, CheckCircle } from 'lucide-react';
+import { ArrowUpRight, ArrowDownRight, Activity, Wallet, ShoppingBag, Landmark, ShieldAlert, CheckCircle, RefreshCw } from 'lucide-react';
+import { useState } from 'react';
 
 export default function Dashboard({ state, actions }) {
-  // Helpers
+  const [refreshing, setRefreshing] = useState(false);
+  // Helpers — ALL journal data from database, no status filter
   const getPostedJournalItems = () => {
     return state.journalItems.filter(ji => {
       const je = state.journalEntries.find(e => e.id === ji.journal_entry_id);
-      if (!je) return false;
-      if (je.transaction_id) {
-        const tx = state.transactions.find(t => t.id === je.transaction_id);
-        return tx && tx.status === 'posted';
-      }
-      return true; // depreciation, period closing, etc.
+      return !!je;
     });
   };
 
@@ -28,14 +25,14 @@ export default function Dashboard({ state, actions }) {
   const salesPrimaryCode = getCoaByRole(state.coa, 'default_sales_account');
   const cashPrimaryCode = getCoaByRole(state.coa, 'default_cash_account') || '1010';
 
-  // 1. Total Penjualan (Posted)
+  // 1. Total Penjualan
   const totalSales = state.transactions
-    .filter(t => t.type === 'Pemasukan' && t.category_code === salesPrimaryCode && t.status === 'posted')
+    .filter(t => t.type === 'Pemasukan' && t.category_code === salesPrimaryCode)
     .reduce((sum, t) => sum + Number(t.nominal || 0), 0);
 
-  // 2. Total Pengeluaran (Posted)
+  // 2. Total Pengeluaran
   const totalExpensesTx = state.transactions
-    .filter(t => t.type === 'Pengeluaran' && t.status === 'posted')
+    .filter(t => t.type === 'Pengeluaran')
     .reduce((sum, t) => sum + Number(t.nominal || 0), 0);
 
   // 3. Laba/Rugi Bersih (from COA Classification)
@@ -122,14 +119,39 @@ export default function Dashboard({ state, actions }) {
 
   return (
     <div className="dashboard-view" style={{ display: 'flex', flexDirection: 'column', gap: '2rem' }}>
-      <div>
-        <h2 style={{ margin: 0 }}>Dashboard Keuangan</h2>
-        <p style={{ color: 'var(--color-text-muted)', margin: '0.25rem 0 0 0' }}>
-          Selamat datang di panel SorgumLedger. Berikut adalah ringkasan finansial Sorgumology.
-        </p>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem' }}>
+        <div>
+          <h2 style={{ margin: 0 }}>Dashboard Keuangan</h2>
+          <p style={{ color: 'var(--color-text-muted)', margin: '0.25rem 0 0 0' }}>
+            Selamat datang di panel SorgumLedger. Berikut adalah ringkasan finansial {state.companySettings?.company_name || 'perusahaan'}.
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', gap: '0.5rem' }}>
+          <button
+            className="btn btn-outline"
+            style={{ padding: '6px 14px', fontSize: '12px' }}
+            onClick={async () => { setRefreshing(true); await actions.loadAll(); setRefreshing(false); }}
+            disabled={refreshing}
+          >
+            <RefreshCw size={14} style={{ marginRight: '6px', animation: refreshing ? 'spin 1s linear infinite' : 'none' }} />
+            {refreshing ? 'Memuat...' : 'Refresh'}
+          </button>
+        </div>
       </div>
 
       {/* KPI Cards Grid */}
+      {/* Diagnostic: data status */}
+      <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', fontSize: '11px', color: 'var(--color-text-muted)', background: 'rgba(255,255,255,0.02)', padding: '0.5rem 1rem', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.05)' }}>
+        <span>COA: <b style={{ color: state.coa.length > 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>{state.coa.length}</b></span>
+        <span>Transaksi: <b style={{ color: state.transactions.length > 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>{state.transactions.length}</b></span>
+        <span>Jurnal Entry: <b style={{ color: state.journalEntries.length > 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>{state.journalEntries.length}</b></span>
+        <span>Jurnal Item: <b style={{ color: state.journalItems.length > 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>{state.journalItems.length}</b></span>
+        <span>Inventory: <b style={{ color: state.inventory.length > 0 ? 'var(--color-success)' : 'var(--color-danger)' }}>{state.inventory.length}</b></span>
+        <span>Kas Code: <b>{salesPrimaryCode ? 'OK' : 'N/A'}</b></span>
+        <span>Sales Code: <b>{cashPrimaryCode}</b></span>
+        <span>Posted Items: <b>{postedItems.length}</b></span>
+      </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '1.25rem' }}>
         {/* Card 1: Total Sales */}
         <div className="kpi-card glass-panel" onClick={() => actions.setActiveTab('reports', 'labarugi')} style={{ position: 'relative', overflow: 'hidden', cursor: 'pointer', transition: 'all 0.2s ease' }}>
@@ -140,7 +162,7 @@ export default function Dashboard({ state, actions }) {
             </span>
           </div>
           <h3 style={{ fontSize: '1.4rem', fontWeight: '700', margin: '0 0 0.5rem 0' }}>{formatRp(totalSales)}</h3>
-          <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>Akumulasi transaksi disetujui & diposting</span>
+          <span style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>Akumulasi semua transaksi di database</span>
         </div>
 
         {/* Card 2: Laba Rugi */}

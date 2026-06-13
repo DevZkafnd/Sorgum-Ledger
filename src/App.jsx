@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import './index.css';
-import { db, isDemoMode } from './supabaseClient';
+import { supabase, db, getAll, insert, update, deleteRecord, updateStock, getSettings, upsertSettings } from './supabaseClient';
 import Auth from './components/Auth';
 import Sidebar from './components/Sidebar';
 import Dashboard from './components/Dashboard';
@@ -29,6 +29,46 @@ export const getCoaByRole = (coa, role) => coa.find(c => c?.system_role === role
 export const getCoaByClass = (coa, cls) => coa.filter(c => c?.account_class === cls);
 export const getCoaByBehavior = (coa, key) => coa.filter(c => c?.behaviors?.[key] === true);
 
+// Helper untuk validasi dan perhitungan stok
+const validateAndCalculateStock = (inventory, product_sku, quantity, type, category_code, coa) => {
+  const item = inventory.find(i => i.sku === product_sku);
+  if (!item) throw new Error('Barang tidak ditemukan di inventory');
+  
+  const salesPrimary = getCoaByRole(coa, 'default_sales_account');
+  const inventoryRaw = getCoaByRole(coa, 'default_inventory_raw_account');
+  const inventoryFinished = getCoaByRole(coa, 'default_inventory_finished_account');
+  
+  // Validasi kategori sesuai tipe barang
+  if (type === 'Pemasukan' && category_code !== salesPrimary) {
+    throw new Error('Transaksi penjualan harus menggunakan kategori Penjualan Produk');
+  }
+  if (type === 'Pengeluaran' && category_code !== inventoryRaw && category_code !== inventoryFinished) {
+    throw new Error('Transaksi pembelian inventory harus menggunakan kategori Persediaan Bahan Baku atau Persediaan Produk Jadi');
+  }
+  if (type === 'Pengeluaran' && category_code === inventoryRaw && item.type !== 'Bahan Baku') {
+    throw new Error('Kategori Persediaan Bahan Baku hanya untuk barang dengan tipe Bahan Baku');
+  }
+  if (type === 'Pengeluaran' && category_code === inventoryFinished && item.type !== 'Produk Jadi') {
+    throw new Error('Kategori Persediaan Produk Jadi hanya untuk barang dengan tipe Produk Jadi');
+  }
+  
+  // Hitung stok baru
+  const qty = Number(quantity);
+  let newStock;
+  if (type === 'Pemasukan') {
+    // Penjualan: kurangi stok
+    if (item.stock < qty) {
+      throw new Error(`Stok ${item.name} tidak mencukupi (Tersedia: ${item.stock}, Diperlukan: ${qty})`);
+    }
+    newStock = item.stock - qty;
+  } else {
+    // Pembelian: tambah stok
+    newStock = item.stock + qty;
+  }
+  
+  return { item, newStock };
+};
+
 // ─── Initial State ───────────────────────────────────────────────────────────
 const initState = {
   coa:                 [],
@@ -45,7 +85,7 @@ const initState = {
   companySettings:     {},
   user:                null,
   loading:             true,
-  activeTab:           localStorage.getItem('sl_active_tab') || 'dashboard',
+  activeTab:           'dashboard',
 };
 
 export default function App() {
@@ -55,70 +95,130 @@ export default function App() {
 
   // ── Auth ────────────────────────────────────────────────────────────────
   useEffect(() => {
-    db.auth.getSession().then(({ data }) => {
-      const user = data?.session?.user ?? null;
-      patch({ user, loading: false });
+    supabase.auth.getSession().then(({ data }) => {
+      const session = data?.session;
+      if (session?.user) {
+        loadUserData(session.user);
+      } else {
+        patch({ user: null, loading: false });
+      }
     });
-    const { data: { subscription } } = db.auth.onAuthStateChange((_ev, session) => {
-      patch({ user: session?.user ?? null });
+    
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_ev, session) => {
+      if (session?.user) {
+        loadUserData(session.user);
+      } else {
+        patch({ user: null, loading: false });
+      }
     });
+    
     return () => subscription?.unsubscribe();
+  }, []);
+
+  const loadUserData = async (authUser) => {
+    try {
+      const { data: userData, error } = await supabase
+        .from('users')
+        .select('*')
+        .eq('id', authUser.id)
+        .single();
+
+      if (error) throw error;
+
+      if (userData) {
+        patch({ 
+          user: { 
+            ...authUser, 
+            role: userData.role,
+            status: userData.status,
+            company_id: userData.company_id 
+          }, 
+          loading: false 
+        });
+      } else {
+        patch({ user: null, loading: false });
+      }
+    } catch (error) {
+      console.error('Error loading user data:', error);
+      patch({ user: null, loading: false });
+    }
+  };
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [coaResult, transactions, journalEntries, journalItems,
+             inventoryResult, fixedAssets, depreciationRecords,
+             closingPeriods, auditLogs, settings, users, invitations] = await Promise.all([
+        getAll('coa'),
+        getAll('transactions'),
+        getAll('journal_entries'),
+        getAll('journal_items'),
+        getAll('inventory'),
+        getAll('fixed_assets'),
+        getAll('depreciation_records'),
+        getAll('closing_periods'),
+        getAll('audit_logs'),
+        getSettings(),
+        getAll('users'),
+        getAll('invitations'),
+      ]);
+
+      setState(s => ({
+        ...s,
+        coa:                 coaResult.data || [],
+        transactions:        transactions.data || [],
+        journalEntries:      journalEntries.data || [],
+        journalItems:        journalItems.data || [],
+        inventory:           inventoryResult.data || [],
+        fixedAssets:         fixedAssets.data || [],
+        depreciationRecords: depreciationRecords.data || [],
+        closingPeriods:      closingPeriods.data || [],
+        auditLogs:           auditLogs.data || [],
+        companySettings:     settings.data || {},
+        users:               users.data || [],
+        invitations:         invitations.data || [],
+        loading:             false,
+      }));
+
+      // Diagnostic: show what was loaded from database
+      console.table({
+        'COA': coaResult.data?.length || 0,
+        'Transactions': transactions.data?.length || 0,
+        'Journal Entries': journalEntries.data?.length || 0,
+        'Journal Items': journalItems.data?.length || 0,
+        'Inventory': inventoryResult.data?.length || 0,
+      });
+      if (coaResult.error) console.warn('COA load error:', coaResult.error);
+      if (transactions.error) console.warn('Transactions load error:', transactions.error);
+      if (journalEntries.error) console.warn('Journal Entries load error:', journalEntries.error);
+      if (journalItems.error) console.warn('Journal Items load error:', journalItems.error);
+      if (inventoryResult.error) console.warn('Inventory load error:', inventoryResult.error);
+    } catch (error) {
+      console.error('Error loading data:', error);
+      setState(s => ({
+        ...s,
+        coa:                 [],
+        transactions:        [],
+        journalEntries:      [],
+        journalItems:        [],
+        inventory:           [],
+        fixedAssets:         [],
+        depreciationRecords: [],
+        closingPeriods:      [],
+        auditLogs:           [],
+        companySettings:     {},
+        users:               [],
+        invitations:         [],
+        loading:             false,
+      }));
+    }
   }, []);
 
   // ── Load data on login ───────────────────────────────────────────────────
   useEffect(() => {
     if (!state.user?.id) return;
     loadAll();
-  }, [state.user?.id]);
-
-  const loadAll = useCallback(async () => {
-    const [coa, transactions, journalEntries, journalItems,
-           inventory, fixedAssets, depreciationRecords,
-           closingPeriods, auditLogs, settings, users, invitations] = await Promise.all([
-      db.getAll('coa'),
-      db.getAll('transactions'),
-      db.getAll('journal_entries'),
-      db.getAll('journal_items'),
-      db.getAll('inventory'),
-      db.getAll('fixed_assets'),
-      db.getAll('depreciation_records'),
-      db.getAll('closing_periods'),
-      db.getAll('audit_logs'),
-      db.getSettings(),
-      db.getAll('users'),
-      db.getAll('invitations'),
-    ]);
-
-    setState(s => {
-      const dbUsers = users.data || [];
-      let updatedUser = s.user;
-      if (s.user) {
-        const found = dbUsers.find(u => u.email.toLowerCase() === s.user.email.toLowerCase() || u.id === s.user.id);
-        if (found) {
-          updatedUser = { ...s.user, role: found.role, status: found.status || 'active', company_id: found.company_id };
-        } else if (!s.user.role) {
-          updatedUser = { ...s.user, role: 'staff', status: 'pending' };
-        }
-      }
-      return {
-        ...s,
-        coa:                 coa.data   || [],
-        transactions:        transactions.data || [],
-        journalEntries:      journalEntries.data || [],
-        journalItems:        journalItems.data || [],
-        inventory:           inventory.data || [],
-        fixedAssets:         fixedAssets.data || [],
-        depreciationRecords: depreciationRecords.data || [],
-        closingPeriods:      closingPeriods.data || [],
-        auditLogs:           auditLogs.data || [],
-        companySettings:     settings.data || {},
-        users:               dbUsers,
-        invitations:         invitations.data || [],
-        user:                updatedUser,
-        loading:             false,
-      };
-    });
-  }, []);
+  }, [state.user?.id, loadAll]);
 
   // ── Audit Logger ─────────────────────────────────────────────────────────
   const addAuditLog = useCallback(async (action, tableName = '', recordId = '', oldValue = null, newValue = null) => {
@@ -140,8 +240,8 @@ export default function App() {
     const cleanNew = sanitizeObj(newValue);
 
     const log = {
-      user_id:    state.user?.id    || 'demo',
-      user_email: state.user?.email || 'demo@sorgum.local',
+      user_id:    state.user?.id,
+      user_email: state.user?.email || null,
       action,
       table_name: tableName,
       record_id:  String(recordId),
@@ -149,19 +249,36 @@ export default function App() {
       new_value:  cleanNew,
       created_at: new Date().toISOString(),
     };
-    const { data } = await db.insert('audit_logs', log);
+
+    const { data, error } = await db.insert('audit_logs', log);
+    if (error) {
+      throw new Error(error.message || 'Gagal menyimpan audit log.');
+    }
     setState(s => ({ ...s, auditLogs: [data || log, ...s.auditLogs] }));
   }, [state.user]);
 
+  // Helper function to get year and month from date (string or Date object)
+  const getYearMonthFromDate = (date) => {
+    if (!date) return null;
+    let d;
+    if (typeof date === 'string') {
+      d = new Date(date);
+    } else if (date instanceof Date) {
+      d = date;
+    } else {
+      return null;
+    }
+    if (isNaN(d.getTime())) return null;
+    return { year: d.getFullYear(), month: d.getMonth() + 1 }; // getMonth() is 0-based
+  };
+
   // ── Check period lock ─────────────────────────────────────────────────────
-  const isPeriodClosed = useCallback((dateStr) => {
-    if (!dateStr) return false;
-    const parts = dateStr.split('-');
-    if (parts.length < 2) return false;
-    const year = Number(parts[0]);
-    const month = Number(parts[1]);
+  const isPeriodClosed = useCallback((date) => {
+    if (!date) return false;
+    const yearMonth = getYearMonthFromDate(date);
+    if (!yearMonth) return false;
     return state.closingPeriods.some(
-      cp => cp.period_month === month && cp.period_year === year
+      cp => cp.period_month === yearMonth.month && cp.period_year === yearMonth.year
     );
   }, [state.closingPeriods]);
 
@@ -170,17 +287,35 @@ export default function App() {
     const {
       date, type, category_code, nominal, description,
       product_sku, quantity, status = 'draft',
+      journalItems, // Optional custom journal items
     } = form;
 
     if (isPeriodClosed(date)) throw new Error('Periode ini sudah ditutup. Tidak dapat menambah transaksi.');
+    if (!state.user?.id) throw new Error('Sesi login tidak valid. Silakan login ulang.');
 
-    const creatorId = state.user?.id || 'demo-user';
+    // Duplicate detection: check if identical transaction already exists
+    const isDuplicate = state.transactions.some(existing => {
+      if (!existing || !existing.date) return false;
+      const sameDate = String(existing.date) === String(date);
+      const sameType = existing.type === type;
+      const sameCategory = existing.category_code === category_code;
+      const sameNominal = Math.abs(Number(existing.nominal) - Number(nominal)) < 0.01;
+      const sameDesc = (existing.description || '').trim().toLowerCase() === (description || '').trim().toLowerCase();
+      const sameSku = (existing.product_sku || '') === (product_sku || '');
+      const sameQty = Math.abs(Number(existing.quantity || 0) - Number(quantity || 0)) < 0.01;
+      return sameDate && sameType && sameCategory && sameNominal && sameDesc && sameSku && sameQty;
+    });
+    if (isDuplicate) {
+      throw new Error('Transaksi duplikat terdeteksi! Transaksi dengan data yang sama sudah ada di sistem.');
+    }
+
+    const creatorId = state.user.id;
     const txFields = {
       date, type, category_code, nominal: Number(nominal),
       description, product_sku: product_sku || null,
       quantity: Number(quantity) || 0, status,
       created_by: creatorId,
-      user_id: state.user?.id,
+      user_id: creatorId,
     };
 
     if (status === 'posted') {
@@ -188,24 +323,41 @@ export default function App() {
       txFields.posted_at = new Date().toISOString();
     }
 
-    // 1. Save transaction
-    const { data: tx } = await db.insert('transactions', txFields);
+    // 1. Validasi sebelum menyimpan transaksi (jika ada product_sku)
+    let stockResult = null;
+    if (product_sku && quantity && status === 'posted' && !journalItems) {
+      stockResult = validateAndCalculateStock(state.inventory, product_sku, quantity, type, category_code, state.coa);
+    }
+
+    // 2. Save transaction
+    const { data: tx, error: txError } = await insert('transactions', txFields);
+    if (txError) {
+      throw new Error(txError.message || 'Gagal menyimpan transaksi.');
+    }
     const finalTx = tx || { ...txFields, id: crypto.randomUUID(), created_at: new Date().toISOString() };
 
     let savedJe = null;
     let savedItems = [];
     let updatedInventory = state.inventory;
 
-    // 2. Only post to Jurnal/Buku Besar and deduct/add stock if status is 'posted'
+    // 3. Only post to Jurnal/Buku Besar if status is 'posted'
     if (status === 'posted') {
-      if (product_sku && quantity && type === 'Pemasukan') {
-        const item = state.inventory.find(i => i.sku === product_sku);
-        if (item && item.stock < Number(quantity)) {
-          throw new Error(`Stok ${item.name} tidak mencukupi (Tersedia: ${item.stock}, Diperlukan: ${quantity}).`);
-        }
+      let lines = [];
+      
+      if (journalItems && journalItems.length > 0) {
+        // Jika ada custom journal items, gunakan itu
+        lines = journalItems;
+      } else {
+        // Jika tidak, buat otomatis
+        lines = buildJournalLines(finalTx, state.inventory, state.coa);
       }
 
-      const lines = buildJournalLines(finalTx, state.inventory, state.coa);
+      // Auto-register COA accounts if they don't exist yet
+      const usedCodes = [...new Set(lines.map(l => l.account_code).filter(Boolean))];
+      if (category_code) usedCodes.push(category_code);
+      if (usedCodes.length > 0) {
+        await db.ensureCoaAccounts(usedCodes);
+      }
 
       // Double-entry validation
       const debitSum = lines.reduce((sum, l) => sum + Number(l.debit || 0), 0);
@@ -215,36 +367,38 @@ export default function App() {
       }
 
       // Save journal entry
-      const { data: je } = await db.insert('journal_entries', {
+      const { data: je, error: jeError } = await db.insert('journal_entries', {
         transaction_id: finalTx.id,
         date,
         description: description || `${type} - ${category_code}`,
         is_closed: false,
         user_id: state.user?.id,
       });
+      if (jeError) {
+        throw new Error(jeError.message || 'Gagal menyimpan jurnal.');
+      }
       savedJe = je;
 
       // Save journal items
       for (const line of lines) {
-        const { data: ji } = await db.insert('journal_items', { ...line, journal_entry_id: je.id });
+        const { data: ji, error: jiError } = await db.insert('journal_items', { ...line, journal_entry_id: je.id });
+        if (jiError) {
+          throw new Error(jiError.message || 'Gagal menyimpan detail jurnal.');
+        }
         savedItems.push(ji || line);
       }
 
       // Update inventory stock if product sale or purchase
-      if (product_sku && quantity) {
-        const item = state.inventory.find(i => i.sku === product_sku);
-        if (item) {
-          const isSale = type === 'Pemasukan';
-          const newStock = isSale 
-            ? Math.max(0, item.stock - Number(quantity))
-            : item.stock + Number(quantity);
-          await db.updateStock(product_sku, newStock);
-          updatedInventory = state.inventory.map(i => i.sku === product_sku ? { ...i, stock: newStock } : i);
+      if (product_sku && quantity && stockResult) {
+        const { error: stockError } = await db.updateStock(product_sku, stockResult.newStock);
+        if (stockError) {
+          throw new Error(stockError.message || 'Gagal memperbarui stok inventori.');
         }
+        updatedInventory = state.inventory.map(i => i.sku === product_sku ? { ...i, stock: stockResult.newStock } : i);
       }
     }
 
-    // 3. Audit Log
+    // 4. Audit Log
     await addAuditLog(
       `Menambahkan transaksi: ${description || type} (${status}) ${formatRp(nominal)}`,
       'transactions', finalTx.id,
@@ -262,6 +416,64 @@ export default function App() {
 
     return finalTx;
   }, [state, isPeriodClosed, addAuditLog]);
+
+  // ── Add Inventory Item ─────────────────────────────────────────────────
+  const addInventoryItem = useCallback(async (form) => {
+    const newItem = {
+      ...form,
+      user_id: state.user?.id,
+    };
+    
+    const { data: item } = await db.insert('inventory', newItem);
+    const finalItem = item || { ...newItem, id: crypto.randomUUID() };
+    
+    await addAuditLog(
+      `Menambahkan barang inventori: ${form.name} (${form.sku})`,
+      'inventory',
+      finalItem.sku,
+      null,
+      finalItem
+    );
+    
+    setState(s => ({
+      ...s,
+      inventory: [finalItem, ...s.inventory],
+    }));
+    
+    return finalItem;
+  }, [state.user, addAuditLog]);
+
+  // ── Adjust Stock ───────────────────────────────────────────────────────
+  const adjustStock = useCallback(async (sku, delta, reason) => {
+    const item = state.inventory.find(i => i.sku === sku);
+    if (!item) {
+      throw new Error('Barang tidak ditemukan.');
+    }
+    
+    const newStock = item.stock + Number(delta);
+    if (newStock < 0) {
+      throw new Error(`Stok tidak mencukupi! Stok saat ini: ${item.stock}, penyesuaian: ${delta}`);
+    }
+    
+    // Update stock in database
+    const { error: stockErr } = await db.updateStock(sku, newStock);
+    if (stockErr) {
+      throw new Error('Gagal memperbarui stok di database: ' + (stockErr.message || stockErr));
+    }
+    
+    await addAuditLog(
+      `Menyesuaikan stok ${item.name} (${sku}): ${delta > 0 ? '+' : ''}${delta} (Alasan: ${reason})`,
+      'inventory',
+      sku,
+      { stock: item.stock },
+      { stock: newStock }
+    );
+    
+    setState(s => ({
+      ...s,
+      inventory: s.inventory.map(i => i.sku === sku ? { ...i, stock: newStock } : i),
+    }));
+  }, [state.inventory, addAuditLog]);
 
   // ── Update Transaction Status & Audit Log & Posting ─────────────────────
   const updateTransactionStatus = useCallback(async (id, newStatus) => {
@@ -285,7 +497,8 @@ export default function App() {
       }
 
       const updates = { status: newStatus };
-      const updaterId = state.user?.id || 'demo-user';
+      if (!state.user?.id) throw new Error('Sesi login tidak valid. Silakan login ulang.');
+      const updaterId = state.user.id;
 
       if (newStatus === 'approved') {
         updates.approved_by = updaterId;
@@ -299,8 +512,16 @@ export default function App() {
         }
       }
 
+      let stockResult = null;
+      if (newStatus === 'posted' && oldStatus !== 'posted' && tx.product_sku && tx.quantity) {
+        stockResult = validateAndCalculateStock(state.inventory, tx.product_sku, tx.quantity, tx.type, tx.category_code, state.coa);
+      }
+
       // Update in database
-      const { data: updatedTx } = await db.update('transactions', id, updates);
+      const { data: updatedTx, error: updateError } = await db.update('transactions', id, updates);
+      if (updateError) {
+        throw new Error(updateError.message || 'Gagal memperbarui status transaksi.');
+      }
       const finalTx = updatedTx || { ...tx, ...updates };
 
       let savedJe = null;
@@ -309,13 +530,6 @@ export default function App() {
 
       // Trigger double-entry posting logic if transitioning to posted
       if (newStatus === 'posted' && oldStatus !== 'posted') {
-        if (finalTx.product_sku && finalTx.quantity && finalTx.type === 'Pemasukan') {
-          const item = state.inventory.find(i => i.sku === finalTx.product_sku);
-          if (item && item.stock < Number(finalTx.quantity)) {
-            throw new Error(`Stok ${item.name} tidak mencukupi (Tersedia: ${item.stock}, Diperlukan: ${finalTx.quantity}).`);
-          }
-        }
-
         const lines = buildJournalLines(finalTx, state.inventory, state.coa);
 
         // Double-entry validation
@@ -326,32 +540,34 @@ export default function App() {
         }
 
         // Save journal entry
-        const { data: je } = await db.insert('journal_entries', {
+        const { data: je, error: jeError } = await db.insert('journal_entries', {
           transaction_id: finalTx.id,
           date: finalTx.date,
           description: finalTx.description || `${finalTx.type} - ${finalTx.category_code}`,
           is_closed: false,
           user_id: state.user?.id,
         });
+        if (jeError) {
+          throw new Error(jeError.message || 'Gagal membuat jurnal posting.');
+        }
         savedJe = je;
 
         // Save journal items
         for (const line of lines) {
-          const { data: ji } = await db.insert('journal_items', { ...line, journal_entry_id: je.id });
+          const { data: ji, error: jiError } = await db.insert('journal_items', { ...line, journal_entry_id: je.id });
+          if (jiError) {
+            throw new Error(jiError.message || 'Gagal menyimpan detail jurnal posting.');
+          }
           savedItems.push(ji || line);
         }
 
         // Update inventory stock if product sale or purchase
-        if (finalTx.product_sku && finalTx.quantity) {
-          const item = state.inventory.find(i => i.sku === finalTx.product_sku);
-          if (item) {
-            const isSale = finalTx.type === 'Pemasukan';
-            const newStock = isSale 
-              ? Math.max(0, item.stock - Number(finalTx.quantity))
-              : item.stock + Number(finalTx.quantity);
-            await db.updateStock(finalTx.product_sku, newStock);
-            updatedInventory = state.inventory.map(i => i.sku === finalTx.product_sku ? { ...i, stock: newStock } : i);
+        if (stockResult) {
+          const { error: stockError } = await db.updateStock(finalTx.product_sku, stockResult.newStock);
+          if (stockError) {
+            throw new Error(stockError.message || 'Gagal memperbarui stok saat posting.');
           }
+          updatedInventory = state.inventory.map(i => i.sku === finalTx.product_sku ? { ...i, stock: stockResult.newStock } : i);
         }
       }
 
@@ -376,48 +592,189 @@ export default function App() {
     }
   }, [state, isPeriodClosed, addAuditLog]);
 
-  // ── Demo Role Switcher ──────────────────────────────────────────────────
-  const changeDemoRole = useCallback(async (role) => {
-    if (!isDemoMode) return;
-    setState(s => {
-      const email = `${role}@sorgum.local`;
-      const updatedUser = { id: `u-${role}`, email, role };
-      localStorage.setItem('sl_session', JSON.stringify(updatedUser));
-      return { ...s, user: updatedUser };
-    });
-  }, []);
-
-  // ── Add Inventory Item ────────────────────────────────────────────────────
-  const addInventoryItem = useCallback(async (item) => {
-    const { data, error } = await db.insert('inventory', { ...item, user_id: state.user?.id });
-    if (error) {
-      throw new Error(error.message || 'Gagal menambahkan barang ke database.');
-    }
-    await addAuditLog(`Menambahkan item inventori: ${item.name}`, 'inventory', item.sku, null, item);
-    setState(s => ({ ...s, inventory: [data || item, ...s.inventory] }));
-  }, [state.user, addAuditLog]);
-
-  const adjustStock = useCallback(async (sku, delta, reason) => {
-    const item = state.inventory.find(i => i.sku === sku);
-    if (!item) {
-      throw new Error('Barang tidak ditemukan di inventori.');
-    }
-    const currentStock = Number(item.stock) || 0;
-    const newStock = Math.max(0, currentStock + Number(delta));
+  // ── Edit Transaction ─────────────────────────────────────────────────────
+  const editTransaction = useCallback(async (id, form) => {
+    const { date, type, category_code, nominal, description, product_sku, quantity, status } = form;
     
-    const { error: updateError } = await db.updateStock(sku, newStock);
-    if (updateError) {
-      throw new Error(updateError.message || 'Gagal memperbarui stok di database.');
+    if (isPeriodClosed(date)) throw new Error('Periode ini sudah ditutup. Tidak dapat mengedit transaksi.');
+    
+    // Ambil transaksi lama
+    const oldTx = state.transactions.find(t => t.id === id);
+    if (!oldTx) throw new Error('Transaksi tidak ditemukan.');
+    
+    if (!state.user?.id) throw new Error('Sesi login tidak valid. Silakan login ulang.');
+    const updaterId = state.user.id;
+    const txFields = {
+      date, type, category_code, nominal: Number(nominal),
+      description, product_sku: product_sku || null,
+      quantity: Number(quantity) || 0, status,
+      updated_by: updaterId,
+    };
+
+    // Validasi sebelum update
+    let stockResult = null;
+    if (status === 'posted' && product_sku && quantity) {
+      let inventoryForValidation = [...state.inventory];
+      if (oldTx.status === 'posted' && oldTx.product_sku && oldTx.quantity) {
+        inventoryForValidation = state.inventory.map(i => {
+          if (i.sku === oldTx.product_sku) {
+            const isOldSale = oldTx.type === 'Pemasukan';
+            return { ...i, stock: isOldSale ? i.stock + Number(oldTx.quantity) : i.stock - Number(oldTx.quantity) };
+          }
+          return i;
+        });
+      }
+      stockResult = validateAndCalculateStock(
+        inventoryForValidation,
+        product_sku, 
+        quantity, 
+        type, 
+        category_code, 
+        state.coa
+      );
     }
 
+    // 1. Update transaction di database
+    const { data: updatedTx, error: updateError } = await db.update('transactions', id, txFields);
+    if (updateError) {
+      throw new Error(updateError.message || 'Gagal memperbarui transaksi.');
+    }
+    const finalTx = updatedTx || { ...oldTx, ...txFields };
+    
+    let updatedInventory = state.inventory;
+    let newJe = null;
+    let newItems = [];
+    
+    // Jika transaksi sebelumnya sudah diposting, kita perlu hapus jurnal lama dan buat jurnal baru
+    if (oldTx.status === 'posted' || status === 'posted') {
+      // Cari dan hapus jurnal lama
+      const oldJe = state.journalEntries.find(je => je.transaction_id === id);
+      if (oldJe) {
+        await db.delete('journal_items', oldJe.id, 'journal_entry_id');
+        await db.delete('journal_entries', oldJe.id);
+        
+        // Jika transaksi lama mempengaruhi inventory, kembalikan stok
+        if (oldTx.product_sku && oldTx.quantity) {
+          const item = state.inventory.find(i => i.sku === oldTx.product_sku);
+          if (item) {
+            const isOldSale = oldTx.type === 'Pemasukan';
+            const reversedStock = isOldSale 
+              ? item.stock + Number(oldTx.quantity)
+              : item.stock - Number(oldTx.quantity);
+            await db.updateStock(oldTx.product_sku, reversedStock);
+            updatedInventory = state.inventory.map(i => i.sku === oldTx.product_sku ? { ...i, stock: reversedStock } : i);
+          }
+        }
+      }
+      
+      // Jika status baru adalah posted, buat jurnal baru
+      if (status === 'posted') {
+        const lines = buildJournalLines(finalTx, updatedInventory, state.coa);
+        
+        // Double-entry validation
+        const debitSum = lines.reduce((sum, l) => sum + Number(l.debit || 0), 0);
+        const creditSum = lines.reduce((sum, l) => sum + Number(l.credit || 0), 0);
+        if (Math.abs(debitSum - creditSum) > 0.01) {
+          throw new Error(`Jurnal tidak seimbang (Debit: ${formatRp(debitSum)}, Kredit: ${formatRp(creditSum)}).`);
+        }
+        
+        // Save new journal entry
+        const { data: je, error: jeError } = await db.insert('journal_entries', {
+          transaction_id: finalTx.id,
+          date,
+          description: description || `${type} - ${category_code}`,
+          is_closed: false,
+          user_id: updaterId,
+        });
+        if (jeError) {
+          throw new Error(jeError.message || 'Gagal menyimpan jurnal transaksi edit.');
+        }
+        newJe = je;
+        
+        // Save new journal items
+        for (const line of lines) {
+          const { data: ji, error: jiError } = await db.insert('journal_items', { ...line, journal_entry_id: je.id });
+          if (jiError) {
+            throw new Error(jiError.message || 'Gagal menyimpan detail jurnal transaksi edit.');
+          }
+          newItems.push(ji || line);
+        }
+        
+        // Update inventory untuk transaksi baru
+        if (stockResult) {
+          const { error: stockError } = await db.updateStock(product_sku, stockResult.newStock);
+          if (stockError) {
+            throw new Error(stockError.message || 'Gagal memperbarui stok transaksi edit.');
+          }
+          updatedInventory = updatedInventory.map(i => i.sku === product_sku ? { ...i, stock: stockResult.newStock } : i);
+        }
+      }
+    }
+
+    // 3. Audit Log
     await addAuditLog(
-      `Penyesuaian stok ${item.name}: ${delta > 0 ? '+' : ''}${delta} (${reason})`,
-      'inventory', sku,
-      { stock: currentStock },
-      { stock: newStock }
+      `Mengedit transaksi: ${description || type} (${status}) ${formatRp(nominal)}`,
+      'transactions', finalTx.id,
+      oldTx,
+      finalTx
     );
-    setState(s => ({ ...s, inventory: s.inventory.map(i => i.sku === sku ? { ...i, stock: newStock } : i) }));
-  }, [state.inventory, addAuditLog]);
+
+    setState(s => ({
+      ...s,
+      transactions: s.transactions.map(t => t.id === id ? finalTx : t),
+      journalEntries: s.journalEntries.filter(je => je.transaction_id !== id).concat(newJe ? [newJe] : []),
+      journalItems: s.journalItems.filter(ji => !newJe || ji.journal_entry_id !== newJe.id).concat(newItems),
+      inventory: updatedInventory,
+    }));
+
+    return finalTx;
+  }, [state, isPeriodClosed, addAuditLog]);
+
+  // ── Delete Transaction ──────────────────────────────────────────────────
+  const deleteTransaction = useCallback(async (id) => {
+    const tx = state.transactions.find(t => t.id === id);
+    if (!tx) throw new Error('Transaksi tidak ditemukan.');
+    
+    if (isPeriodClosed(tx.date)) throw new Error('Periode ini sudah ditutup. Tidak dapat menghapus transaksi.');
+    
+    // 1. Hapus jurnal dan item jurnal jika ada
+    const oldJe = state.journalEntries.find(je => je.transaction_id === id);
+    if (oldJe) {
+      await db.delete('journal_items', oldJe.id, 'journal_entry_id');
+      await db.delete('journal_entries', oldJe.id);
+      
+      // Kembalikan stok inventory jika transaksi mempengaruhi stok
+      if (tx.product_sku && tx.quantity) {
+        const item = state.inventory.find(i => i.sku === tx.product_sku);
+        if (item) {
+          const isSale = tx.type === 'Pemasukan';
+          const reversedStock = isSale 
+            ? item.stock + Number(tx.quantity)
+            : item.stock - Number(tx.quantity);
+          await db.updateStock(tx.product_sku, reversedStock);
+        }
+      }
+    }
+    
+    // 2. Hapus transaksi
+    await db.delete('transactions', id);
+    
+    // 3. Audit Log
+    await addAuditLog(
+      `Menghapus transaksi: ${tx.description || tx.type} (${tx.status}) ${formatRp(tx.nominal)}`,
+      'transactions', id,
+      tx,
+      null
+    );
+    
+    setState(s => ({
+      ...s,
+      transactions: s.transactions.filter(t => t.id !== id),
+      journalEntries: s.journalEntries.filter(je => je.transaction_id !== id),
+      journalItems: s.journalItems.filter(ji => oldJe ? ji.journal_entry_id !== oldJe.id : true),
+      inventory: tx.product_sku && tx.quantity ? s.inventory.map(i => i.sku === tx.product_sku ? { ...i, stock: (state.inventory.find(ii => ii.sku === tx.product_sku)?.stock || 0) + (tx.type === 'Pemasukan' ? Number(tx.quantity) : -Number(tx.quantity)) } : i) : s.inventory,
+    }));
+  }, [state, isPeriodClosed, addAuditLog]);
 
   // ── Add Fixed Asset ───────────────────────────────────────────────────────
   const addAsset = useCallback(async (form) => {
@@ -516,11 +873,9 @@ export default function App() {
     // Unposted transactions check
     const hasUnposted = state.transactions.some(tx => {
       if (!tx.date) return false;
-      const parts = tx.date.split('-');
-      if (parts.length < 2) return false;
-      const y = Number(parts[0]);
-      const m = Number(parts[1]);
-      return m === month && y === year && tx.status !== 'posted';
+      const yearMonth = getYearMonthFromDate(tx.date);
+      if (!yearMonth) return false;
+      return yearMonth.month === month && yearMonth.year === year && tx.status !== 'posted';
     });
     if (hasUnposted) {
       throw new Error(`Tidak dapat menutup periode. Masih ada transaksi yang belum diposting (berstatus selain POSTED) pada periode ini.`);
@@ -530,11 +885,9 @@ export default function App() {
     const periodItems = state.journalItems.filter(ji => {
       const je = state.journalEntries.find(e => e.id === ji.journal_entry_id);
       if (!je || !je.date) return false;
-      const parts = je.date.split('-');
-      if (parts.length < 2) return false;
-      const y = Number(parts[0]);
-      const m = Number(parts[1]);
-      return m === month && y === year;
+      const yearMonth = getYearMonthFromDate(je.date);
+      if (!yearMonth) return false;
+      return yearMonth.month === month && yearMonth.year === year;
     });
     const { coa } = state;
     let revenue = 0, expenses = 0;
@@ -571,25 +924,17 @@ export default function App() {
     // 3. Mark all period transactions as closed
     for (const tx of state.transactions) {
       if (tx.date) {
-        const parts = tx.date.split('-');
-        if (parts.length >= 2) {
-          const y = Number(parts[0]);
-          const m = Number(parts[1]);
-          if (m === month && y === year) {
-            await db.update('transactions', tx.id, { is_closed: true });
-          }
+        const yearMonth = getYearMonthFromDate(tx.date);
+        if (yearMonth && yearMonth.month === month && yearMonth.year === year) {
+          await db.update('transactions', tx.id, { is_closed: true });
         }
       }
     }
     for (const je2 of state.journalEntries) {
       if (je2.date) {
-        const parts = je2.date.split('-');
-        if (parts.length >= 2) {
-          const y = Number(parts[0]);
-          const m = Number(parts[1]);
-          if (m === month && y === year) {
-            await db.update('journal_entries', je2.id, { is_closed: true });
-          }
+        const yearMonth = getYearMonthFromDate(je2.date);
+        if (yearMonth && yearMonth.month === month && yearMonth.year === year) {
+          await db.update('journal_entries', je2.id, { is_closed: true });
         }
       }
     }
@@ -599,7 +944,7 @@ export default function App() {
       period_month: month,
       period_year:  year,
       net_income:   netIncome,
-      closed_by:    state.user?.email || 'demo',
+      closed_by:    state.user?.email || null,
       user_id:      state.user?.id,
     });
 
@@ -817,13 +1162,63 @@ export default function App() {
     return data || newAccount;
   }, [state.coa, addAuditLog]);
 
+  // ── Edit COA Account ──────────────────────────────────────────────────────
+  const editCoaAccount = useCallback(async (oldCode, form) => {
+    const { code, name, account_class, sub_classification, normal_balance } = form;
+
+    // Check if new code conflicts with another account
+    if (code !== oldCode && state.coa.some(c => c.code === code)) {
+      throw new Error(`Kode akun ${code} sudah digunakan.`);
+    }
+
+    // Check if account is used in journal items (prevent code change if so)
+    if (code !== oldCode) {
+      const usedInJournal = state.journalItems.some(ji => ji.account_code === oldCode);
+      if (usedInJournal) {
+        throw new Error('Tidak dapat mengubah kode akun yang sudah digunakan dalam jurnal. Ubah nama akun saja.');
+      }
+    }
+
+    const updates = { code, name, account_class, sub_classification, normal_balance };
+    const { error } = await db.update('coa', oldCode, updates);
+    if (error) throw new Error(error.message || 'Gagal mengedit akun.');
+
+    await addAuditLog(`Mengedit akun COA: ${oldCode} → ${code} - ${name}`, 'coa', code, { code: oldCode }, updates);
+    setState(s => ({
+      ...s,
+      coa: s.coa.map(c => c.code === oldCode ? { ...c, ...updates } : c),
+    }));
+  }, [state.coa, state.journalItems, addAuditLog]);
+
+  // ── Delete COA Account ────────────────────────────────────────────────────
+  const deleteCoaAccount = useCallback(async (code) => {
+    // Prevent deletion if used in journal items
+    const usedInJournal = state.journalItems.some(ji => ji.account_code === code);
+    if (usedInJournal) {
+      throw new Error('Tidak dapat menghapus akun yang sudah digunakan dalam jurnal.');
+    }
+
+    // Prevent deletion of system role accounts
+    const account = state.coa.find(c => c.code === code);
+    if (account?.system_role) {
+      throw new Error('Tidak dapat menghapus akun sistem (system_role). Akun ini dibutuhkan oleh aplikasi.');
+    }
+
+    const { error } = await db.delete('coa', code);
+    if (error) throw new Error(error.message || 'Gagal menghapus akun.');
+
+    await addAuditLog(`Menghapus akun COA: ${code} - ${account?.name}`, 'coa', code, account, null);
+    setState(s => ({
+      ...s,
+      coa: s.coa.filter(c => c.code !== code),
+    }));
+  }, [state.coa, state.journalItems, addAuditLog]);
+
   const signOut = useCallback(async () => {
-    await db.auth.signOut();
-    localStorage.removeItem('sl_force_demo');
-    localStorage.removeItem('sl_session');
+    await supabase.auth.signOut();
     localStorage.removeItem('sl_active_tab');
-    patch({ user: null });
-    window.location.reload();
+    localStorage.removeItem('sl_timeout_alert');
+    patch({ user: null, activeTab: 'dashboard', loading: false });
   }, []);
 
   // Session timeout hook (15 minutes idle)
@@ -857,8 +1252,9 @@ export default function App() {
     addTransaction, addInventoryItem, adjustStock,
     addAsset, postDepreciation, closePeriod,
     updateCompanySettings, updateUserStatus, addAuditLog, signOut, loadAll,
-    isPeriodClosed, updateTransactionStatus, changeDemoRole,
-    inviteUser, cancelInvite, changeUserRole, addCoaAccount,
+    isPeriodClosed, updateTransactionStatus,
+    inviteUser, cancelInvite, changeUserRole, addCoaAccount, editCoaAccount, deleteCoaAccount,
+    editTransaction, deleteTransaction,
     setActiveTab: (tab, subTab = null, extra = null) => {
       localStorage.setItem('sl_active_tab', tab);
       if (subTab) {
@@ -949,10 +1345,8 @@ export default function App() {
         activeTab={state.activeTab}
         setActiveTab={actions.setActiveTab}
         user={state.user}
-        isDemoMode={isDemoMode}
         signOut={signOut}
         lowStockCount={lowStockCount}
-        changeDemoRole={changeDemoRole}
         companySettings={state.companySettings}
       />
       <main className="main-content">
@@ -971,11 +1365,11 @@ function buildJournalLines(form, inventory, coa) {
   const qty = Number(quantity) || 0;
   const lines = [];
 
-  const salesPrimary = getCoaByRole(coa, 'default_sales_account');
-  const cashPrimary = getCoaByRole(coa, 'default_cash_account');
-  const cogsPrimary = getCoaByRole(coa, 'default_cogs_account');
-  const inventoryRaw = getCoaByRole(coa, 'default_inventory_raw_account');
-  const inventoryFinished = getCoaByRole(coa, 'default_inventory_finished_account');
+  const salesPrimary = getCoaByRole(coa, 'default_sales_account') || '4010';
+  const cashPrimary = getCoaByRole(coa, 'default_cash_account') || '1010';
+  const cogsPrimary = getCoaByRole(coa, 'default_cogs_account') || '5010';
+  const inventoryRaw = getCoaByRole(coa, 'default_inventory_raw_account') || '1060';
+  const inventoryFinished = getCoaByRole(coa, 'default_inventory_finished_account') || '1050';
 
   if (type === 'Pemasukan') {
     if (category_code === salesPrimary && product_sku) {
@@ -994,9 +1388,15 @@ function buildJournalLines(form, inventory, coa) {
       lines.push({ account_code: category_code,  debit: 0,   credit: nom });
     }
   } else {
-    // Expense — Kredit Kas, Debit expense account
-    lines.push({ account_code: category_code, debit: nom, credit: 0   });
-    lines.push({ account_code: cashPrimary,         debit: 0,   credit: nom });
+    if ((category_code === inventoryRaw || category_code === inventoryFinished) && product_sku) {
+      // Purchase of inventory (raw material or finished goods)
+      lines.push({ account_code: category_code, debit: nom, credit: 0 });
+      lines.push({ account_code: cashPrimary, debit: 0, credit: nom });
+    } else {
+      // Generic expense
+      lines.push({ account_code: category_code, debit: nom, credit: 0 });
+      lines.push({ account_code: cashPrimary, debit: 0, credit: nom });
+    }
   }
 
   return lines;

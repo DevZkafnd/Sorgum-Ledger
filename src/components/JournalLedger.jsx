@@ -1,50 +1,60 @@
 import { useState, Fragment, useEffect } from 'react';
 import { formatRp, formatDate, getCoaByRole } from '../App';
-import { Book, Columns } from 'lucide-react';
+import { Book, Columns, RefreshCw } from 'lucide-react';
 
 export default function JournalLedger({ state, actions }) {
-  const { coa, journalEntries, journalItems, transactions } = state;
+  const { coa, journalEntries, journalItems } = state;
+  const { loadAll } = actions;
+  const [refreshing, setRefreshing] = useState(false);
   const [activeSubTab, setActiveSubTab] = useState(() => localStorage.getItem('sl_sub_tab_journal') || 'journal'); // 'journal' | 'ledger'
   
   // State for Ledger account selection
-  const [selectedAccount, setSelectedAccount] = useState(() => localStorage.getItem('sl_selected_account_journal') || ''); // default lazy Kas
+  const [selectedAccount, setSelectedAccount] = useState('');
 
-  useEffect(() => {
-    if (!selectedAccount && coa.length > 0) {
-      const cashCode = getCoaByRole(coa, 'default_cash_account') || coa[0]?.code || '1010';
-      setSelectedAccount(cashCode);
-    }
-  }, [coa, selectedAccount]);
-
-  useEffect(() => {
-    if (state.activeTab === 'journal') {
-      const storedSubTab = localStorage.getItem('sl_sub_tab_journal');
-      const storedAccount = localStorage.getItem('sl_selected_account_journal');
-      if (storedSubTab && storedSubTab !== activeSubTab) {
-        setActiveSubTab(storedSubTab);
-      }
-      if (storedAccount && storedAccount !== selectedAccount) {
-        setSelectedAccount(storedAccount);
-      }
-    }
-  }, [state.activeTab]);
-
-  // Filter posted journal entries only
+  // All journal entries + items from database (no status filter)
   const getPostedEntries = () => {
-    return journalEntries.filter(je => {
-      if (je.transaction_id) {
-        const tx = transactions.find(t => t.id === je.transaction_id);
-        return tx && tx.status === 'posted';
-      }
-      return true; // depreciation or period closing
-    }).sort((a, b) => new Date(b.date) - new Date(a.date));
+    return [...journalEntries].sort((a, b) => new Date(b.date) - new Date(a.date));
   };
 
   const postedEntries = getPostedEntries();
   const postedJeIds = new Set(postedEntries.map(e => e.id));
   
-  // Filter journal items belonging to posted entries
+  // All journal items belonging to journal entries
   const postedItems = journalItems.filter(ji => postedJeIds.has(ji.journal_entry_id));
+
+  // Find accounts that actually have journal entries (active accounts)
+  const activeAccountCodes = [...new Set(postedItems.map(ji => ji.account_code))];
+  const activeAccounts = coa.filter(c => activeAccountCodes.includes(c.code));
+
+  // Initialize selectedAccount from COA (validate localStorage value)
+  useEffect(() => {
+    if (coa.length === 0) return;
+    const stored = localStorage.getItem('sl_selected_account_journal');
+    const cashCode = getCoaByRole(coa, 'default_cash_account');
+    
+    if (stored && coa.some(c => c.code === stored)) {
+      setSelectedAccount(stored);
+    } else if (activeAccountCodes.length > 0) {
+      // Default to cash account if it has entries, else first active account
+      if (activeAccountCodes.includes(cashCode)) {
+        setSelectedAccount(cashCode);
+      } else {
+        setSelectedAccount(activeAccountCodes[0]);
+      }
+    } else {
+      // No journal entries yet, default to cash account or first COA
+      setSelectedAccount(cashCode || coa[0]?.code || '');
+    }
+  }, [coa.length, postedItems.length]);
+
+  useEffect(() => {
+    if (state.activeTab === 'journal') {
+      const storedSubTab = localStorage.getItem('sl_sub_tab_journal');
+      if (storedSubTab && storedSubTab !== activeSubTab) {
+        setActiveSubTab(storedSubTab);
+      }
+    }
+  }, [state.activeTab]);
 
   // Get account details
   const currentCoa = coa.find(c => c.code === selectedAccount) || coa[0];
@@ -101,7 +111,19 @@ export default function JournalLedger({ state, actions }) {
           </p>
         </div>
 
-        <div className="tab-group" style={{ display: 'flex', gap: '0.5rem', background: 'rgba(255,255,255,0.02)', padding: '4px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.05)' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            className="btn btn-outline"
+            style={{ padding: '6px 14px', fontSize: '13px' }}
+            onClick={async () => { setRefreshing(true); await loadAll(); setRefreshing(false); }}
+            disabled={refreshing}
+            title="Refresh data dari database"
+          >
+            <RefreshCw size={14} style={{ marginRight: '6px', animation: refreshing ? 'spin 1s linear infinite' : 'none' }} />
+            {refreshing ? 'Memuat...' : 'Refresh'}
+          </button>
+
+          <div className="tab-group" style={{ display: 'flex', gap: '0.5rem', background: 'rgba(255,255,255,0.02)', padding: '4px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.05)' }}>
           <button
             className={`btn ${activeSubTab === 'journal' ? 'btn-primary' : 'btn-outline'}`}
             style={{ padding: '6px 16px', fontSize: '13px' }}
@@ -116,13 +138,21 @@ export default function JournalLedger({ state, actions }) {
           >
             <Columns size={14} style={{ marginRight: '6px' }} /> Buku Besar
           </button>
+          </div>
         </div>
       </div>
+
+      {/* Info box showing data status */}
+      {postedEntries.length === 0 && journalEntries.length > 0 && (
+        <div className="alert alert-info" style={{ fontSize: '12px' }}>
+          💡 Ada {journalEntries.length} entri jurnal di database, tapi belum ada yang berstatus "posted". Transaksi harus diposting agar muncul di Buku Jurnal & Buku Besar.
+        </div>
+      )}
 
       {activeSubTab === 'journal' ? (
         /* ── Jurnal Umum View ── */
         <div className="card glass-panel" style={{ padding: '1.5rem' }}>
-          <h4 style={{ margin: '0 0 1.5rem 0' }}>Jurnal Umum Historis (Posted Only)</h4>
+          <h4 style={{ margin: '0 0 1.5rem 0' }}>Jurnal Umum (Semua Transaksi)</h4>
 
           <div className="table-responsive">
             <table className="table" style={{ fontSize: '13px' }}>
@@ -181,7 +211,10 @@ export default function JournalLedger({ state, actions }) {
                 ) : (
                   <tr>
                     <td colSpan="6" style={{ textAlign: 'center', color: 'var(--color-text-muted)', padding: '3rem' }}>
-                      Belum ada entri jurnal yang dibukukan (posted).
+                      {journalEntries.length === 0 
+                        ? 'Belum ada entri jurnal. Tambahkan transaksi terlebih dahulu di menu Transaksi, lalu posting agar muncul di sini.'
+                        : `Terdapat ${journalEntries.length} entri jurnal, tapi belum ada yang berstatus "posted". Posting transaksi dari menu Transaksi.`
+                      }
                     </td>
                   </tr>
                 )}
@@ -201,11 +234,28 @@ export default function JournalLedger({ state, actions }) {
                   onChange={(e) => { setSelectedAccount(e.target.value); localStorage.setItem('sl_selected_account_journal', e.target.value); }}
                   style={{ width: '100%', fontSize: '13px' }}
                 >
-                  {coa.map(c => (
-                    <option key={c.code} value={c.code}>
-                      {c.code} - {c.name} ({c.sub_classification})
-                    </option>
-                  ))}
+                  {coa.length === 0 ? (
+                    <option value="">Memuat data COA...</option>
+                  ) : (
+                    <>
+                      {activeAccounts.length > 0 && (
+                        <optgroup label={`Akun Aktif (${activeAccounts.length} akun memiliki transaksi)`}>
+                          {activeAccounts.map(c => (
+                            <option key={c.code} value={c.code}>
+                              {c.code} - {c.name} ({c.sub_classification})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="Semua Akun COA">
+                        {coa.filter(c => !activeAccountCodes.includes(c.code)).map(c => (
+                          <option key={c.code} value={c.code}>
+                            {c.code} - {c.name} ({c.sub_classification})
+                          </option>
+                        ))}
+                      </optgroup>
+                    </>
+                  )}
                 </select>
               </div>
 
@@ -281,7 +331,9 @@ export default function JournalLedger({ state, actions }) {
                   ) : (
                     <tr>
                       <td colSpan="5" style={{ textAlign: 'center', color: 'var(--color-text-muted)', padding: '3rem' }}>
-                        Tidak ada transaksi mutasi untuk akun ini pada sistem.
+                        {postedItems.filter(ji => ji.account_code === selectedAccount).length === 0 
+                          ? `Tidak ada transaksi mutasi untuk akun ${currentCoa?.name || selectedAccount}. Coba pilih akun lain yang memiliki transaksi.`
+                          : 'Tidak ada data untuk ditampilkan.'}
                       </td>
                     </tr>
                   )}
